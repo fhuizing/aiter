@@ -6,19 +6,24 @@ the verify steps of DSpark.
 
 The kernels are those of mixed_moe_gemm_2stage_common.py (stage 1), moe_fused_s12.py (stage 1
 and stage 2 in one launch, up to 512 rows), mxmoe_dispatcher.py (stage 2) and moe_reduce.py
-(reduction), with the changes that an ATTLAS search selected:
+(reduction), with the changes that ATTLAS searches selected. Stage 2 stores a route row
+as bf16, or as MXFP8 with AITER_FLYDSL_STAGE2_FP8=1 (5,120 FP8 values and 160 e8m0
+scales, the route weight applied by the reduction); both are taken.
 
-- stage 2 (two-launch path): each XCD runs whole sort blocks with all their output tiles;
-  every K tile of the activations has its own LDS slot, so there is no barrier between
-  K steps; rows of padding read past the end of the activations (zeros, no memory
-  request); a 64-row tile whose upper half is padding skips that half;
-- stage 2 (both paths): an epilogue that loads one route weight and one id per lane before
-  the last K step and stores the route values 16 bytes at a time;
+- stage 2 (both paths): every K tile of the activations has its own LDS slot, so there is
+  no barrier between K steps. In the one-launch kernel its tiles are 512 columns wide.
+  Two-launch path only: each XCD runs whole sort blocks with all their output tiles; rows
+  of padding read past the end of the activations (zeros, no memory request); a 64-row
+  tile whose upper half is padding skips that half;
+- stage 2 (both paths, bf16 route rows only): an epilogue that loads one route weight and
+  one id per lane before the last K step and stores the route values 16 bytes at a time.
+  MXFP8 route rows go through the epilogue of mxmoe_gemm_v2.py unchanged;
 - stage 1 (both paths): weight loads two K tiles ahead; rows of padding read past the end
   of the activations. Two-launch path only: a third LDS buffer for the activations, the
   first barrier waits for the activations only, and above 1,024 rows a block whose upper
   half is padding skips that half;
-- reduction: workgroups of 640 threads, loads and stores with the nt bit.
+- reduction: workgroups of 640 threads; with bf16 route rows, loads and stores with the
+  nt bit.
 
 Each change is an argument of a builder that defaults to what the file it comes from does;
 part 5 chooses them. The output has the bits of the kernels this file replaces on every
@@ -3506,10 +3511,12 @@ class _Composed:
 
 
 @functools.cache
-def _build_v2(id1, key2, occ, s2_store_cm=None, s2_fast_epi=None):
+def _build_v2(id1, key2, occ, s2_store_cm=None, s2_fast_epi=None, s2_deep=None):
     m1, lds_target = _stage1_body(_FUSED_S12_BUILT[id1], occ)
     k = dict(zip(G2_KEY, key2))
+    deep_kw = {} if s2_deep is None else {"g2_astages": 1, "g2_bdepth": s2_deep}
     comp = compile_gemm2_a4w4_port(
+        **deep_kw,
         _reduce_store_cache_modifier=s2_store_cm,
         g2_fast_epi=s2_fast_epi,
         BM=k["BM"],
@@ -4093,10 +4100,14 @@ def _gemm2_body_deep(
     c_lds_off=0,
     issue_a=None,
     m_live=None,
+    route_out_fp8=False,
+    g2_defer_weight=False,
+    g2_out_pitch_align=0,
+    g2_scale_blk=8,
 ):
     """gemm2_body_v2 of aiter for one path only (fp8 A resident in LDS for every K tile,
-    fp4 B, bf16 route rows through this file's epilogue), with the B (weight) tiles
-    loaded B_DEPTH - 1 K tiles ahead of their MFMAs instead of one."""
+    fp4 B, bf16 or MXFP8 route rows through the epilogue that _g2_epilog_dispatch picks),
+    with the B (weight) tiles loaded B_DEPTH - 1 K tiles ahead of their MFMAs instead of one."""
     kMChunks = BM // 16
     kHalves = BK // 128
     tilesPerScaleChunk = 256 // BK
@@ -4314,11 +4325,11 @@ def _gemm2_body_deep(
         "topk": topk,
         "SBM": SBM,
         "g2_bf16_lds": True,
-        "route_out_fp8": False,
+        "route_out_fp8": route_out_fp8,
         "route_out_fp4": False,
-        "g2_defer_weight": False,
-        "g2_out_pitch_align": 0,
-        "g2_scale_blk": 8,
+        "g2_defer_weight": g2_defer_weight,
+        "g2_out_pitch_align": g2_out_pitch_align,
+        "g2_scale_blk": g2_scale_blk,
         "g2_epi_lanes": g2_epi_lanes,
         "enable_bias": False,
         "output_n_base": 0,
@@ -4666,7 +4677,10 @@ def compile_gemm2_a4w4_port(
         g2_out_pitch_align = 0
         g2_scale_blk = 8
     elif route_out_fp8 or route_out_fp4:
-        from .mxfp4_gemm_common import FP8OUT_PITCH_ALIGN, FP8OUT_SCALE_BLK
+        from aiter.ops.flydsl.kernels.mxfp4_gemm_common import (
+            FP8OUT_PITCH_ALIGN,
+            FP8OUT_SCALE_BLK,
+        )
 
         g2_defer_weight = True
         g2_out_pitch_align = FP8OUT_PITCH_ALIGN
@@ -4998,6 +5012,10 @@ def compile_gemm2_a4w4_port(
                     c_lds_off=g2_c_off,
                     issue_a=issue_a,
                     m_live=m_live,
+                    route_out_fp8=route_out_fp8,
+                    g2_defer_weight=g2_defer_weight,
+                    g2_out_pitch_align=g2_out_pitch_align,
+                    g2_scale_blk=g2_scale_blk,
                 )
                 return
             gemm2_body_v2(
@@ -5753,6 +5771,16 @@ FUSE_MAX_ROWS_VALUES = [0, 512, 1024, 2048]
 # workgroups per CU that the LDS of the one-launch kernel allows
 FUSE_OCC = 3
 FUSE_OCC_VALUES = [2, 3, 4]
+# One-launch kernel: the stage-2 tiles take the A-resident body of the two-launch stage 2
+# with this B_DEPTH, weight loads B_DEPTH - 1 K tiles ahead (0: aiter's body)
+FUSE_S2_DEEP = 2
+FUSE_S2_DEEP_VALUES = [0, 2]
+FUSE_S2_DEEP_BY_CASE = {}
+# One-launch kernel: columns of a stage-2 tile (9 keeps the served 256). 512 is faster
+# with the A-resident body and slower with aiter's.
+FUSE_S2_BN = 512
+FUSE_S2_BN_VALUES = [256, 512, 9]
+FUSE_S2_BN_BY_CASE = {}
 # Stage-1 build choices. 9 keeps what the served configuration has for the row count:
 # waves per SIMD 2 up to 512 rows and 3 above; XCD swizzle 1, 4, 1 and the cache bits
 # of the weight loads 2, 0, 0 at 384, 768 and 1,536 rows.
@@ -5804,22 +5832,24 @@ S2_BN = 9
 S2_BN_VALUES = [256, 512, 9]
 S2_BN_BY_CASE = {}
 S2_BK = 9
-S2_BK_VALUES = [128, 256, 9]
+S2_BK_VALUES = [128, 9]
 S2_BK_BY_CASE = {}
-# Stage-2 route stores: 9 keeps the 4-byte stores, 0 stores 16 bytes per lane, 2 the
-# same with the nt bit.
-S2_STORE_CM = 0
-S2_STORE_CM_VALUES = [0, 2, 9]
+# Stage-2 route stores: 9 keeps aiter's stores (4 bytes of MXFP8 values and one byte per
+# scale). 0 stores 16 bytes of bf16 per lane and 2 the same with the nt bit: bf16 route
+# rows only, aiter's epilogue refuses them on MXFP8 rows.
+S2_STORE_CM = 9
+S2_STORE_CM_VALUES = [9]
 S2_STORE_CM_BY_CASE = {}
 # Stage-2 weight loads with the nt bit (1) or without (0); 9 keeps the served choice.
 S2_B_NT = 9
 S2_B_NT_VALUES = [0, 1, 9]
 S2_B_NT_BY_CASE = {}
-# Stage-2 epilogue of this file: 0 aiter's, 1 route weights and ids loaded before the
-# K loop, 2 loaded together by the first epilogue step, 3 loaded just before the drain
-# wait ahead of the last K step.
-S2_FAST_EPI = 5
-S2_FAST_EPI_VALUES = [0, 1, 2, 3, 4, 5]
+# Stage-2 epilogue: 0 aiter's. 1 to 5 are _g2_epilog_fast of this file (1 route weights
+# and ids loaded before the K loop, 2 loaded together by the first epilogue step, 3 loaded
+# just before the drain wait ahead of the last K step, 5 one weight and id per lane): it
+# is written for bf16 route rows and asserts on MXFP8 rows.
+S2_FAST_EPI = 0
+S2_FAST_EPI_VALUES = [0]
 S2_FAST_EPI_BY_CASE = {}
 # Stage-2 waves per SIMD that the register allocation must allow; 9 sets none.
 S2_WAVES_PER_EU = 9
@@ -5845,12 +5875,12 @@ S1_HALF_SKIP_BY_CASE = {}
 S1_A_ROW_MAJOR = 0
 S1_A_ROW_MAJOR_VALUES = [0, 1]
 S1_A_ROW_MAJOR_BY_CASE = {}
-# Stage-2 epilogue inside the one-launch kernel: 0 aiter's (4-byte route stores), 1-5 the
-# epilogues of S2_FAST_EPI with 16-byte route stores, 6 aiter's with 16-byte route stores
-FUSE_S2_EPI = 5
-FUSE_S2_EPI_VALUES = [0, 1, 2, 3, 4, 5, 6]
+# Stage-2 epilogue inside the one-launch kernel: 0 aiter's. 1 to 5 are the epilogues of
+# S2_FAST_EPI with 16-byte route stores and 6 is aiter's with 16-byte route stores: bf16
+# route rows only.
+FUSE_S2_EPI = 0
+FUSE_S2_EPI_VALUES = [0]
 FUSE_S2_EPI_BY_CASE = {}
-# Reduction threads per workgroup (0 keeps the served 1024, of which 384 idle)
 # Stage 1 (two-launch path): the prologue barrier waits for the A DMAs only,
 # not for the first weight tile.
 S1_B0_LATE = 1
@@ -5860,18 +5890,28 @@ S1_B0_LATE_BY_CASE = {}
 S1_A_RING3 = 1
 S1_A_RING3_VALUES = [0, 1]
 S1_A_RING3_BY_CASE = {}
-
+# Reduction threads per workgroup (0 keeps the served 1024, of which 384 idle)
 RED_BLOCK = 640
 RED_BLOCK_VALUES = [0, 128, 320, 640]
 RED_BLOCK_BY_CASE = {}
 # Reduction route loads with the nt bit (1) or as served (0)
-RED_NT = 1
+RED_NT = 0
 RED_NT_VALUES = [0, 1]
 RED_NT_BY_CASE = {}
 # Reduction output stores with the nt bit (1) or plain (0)
-RED_NT_STORE = 1
+RED_NT_STORE = 0
 RED_NT_STORE_VALUES = [0, 1]
 RED_NT_STORE_BY_CASE = {}
+
+# With bf16 route rows (the stage-2 build has out_dtype="bf16"), the five choices above
+# that are off or at aiter's value because their code handles bf16 rows only.
+BF16_ROWS = {
+    "FUSE_S2_EPI": 5,
+    "S2_STORE_CM": 0,
+    "S2_FAST_EPI": 5,
+    "RED_NT": 1,
+    "RED_NT_STORE": 1,
+}
 
 
 def _choice(value, by_case, case):
@@ -5908,6 +5948,7 @@ def moe(plan):
     plan.workspace      pointer to WS_INTS int32 zeros for the one-launch kernel, which
                         must be all zero again when the call ends
     """
+    bf16_rows = plan.s2_config["out_dtype"] == "bf16"
     kwargs = dict(plan.s1_kwargs)
     for name, value, by_case in (
         ("waves_per_eu", S1_WAVES_PER_EU, S1_WAVES_PER_EU_BY_CASE),
@@ -5940,6 +5981,8 @@ def moe(plan):
     exe1 = _stage1(tuple(sorted(kwargs.items())))
     if plan.rows <= _choice(FUSE_MAX_ROWS, {}, plan.case):
         fuse_epi = _choice(FUSE_S2_EPI, FUSE_S2_EPI_BY_CASE, plan.case)
+        if bf16_rows:
+            fuse_epi = BF16_ROWS["FUSE_S2_EPI"]
         fe_cm, fe_mode = (None, None)
         if fuse_epi in (1, 2, 3, 4, 5):
             fe_cm = 0
@@ -5948,12 +5991,17 @@ def moe(plan):
             ]
         elif fuse_epi == 6:
             fe_cm = 0
+        config = dict(plan.s2_config)
+        fuse_bn = _choice(FUSE_S2_BN, FUSE_S2_BN_BY_CASE, plan.case)
+        if fuse_bn != 9:
+            config["BN"] = fuse_bn
         fused = _build_v2(
             id(exe1),
-            tuple(plan.s2_config[name] for name in G2_KEY),
+            tuple(config[name] for name in G2_KEY),
             FUSE_OCC,
             fe_cm,
             fe_mode,
+            _choice(FUSE_S2_DEEP, FUSE_S2_DEEP_BY_CASE, plan.case) or None,
         )
         _dispatch(
             fused,
@@ -5977,7 +6025,11 @@ def moe(plan):
             chosen = _choice(value, by_case, plan.case)
             if chosen != 9:
                 config[name] = chosen
+        if bf16_rows:
+            config["_reduce_store_cache_modifier"] = BF16_ROWS["S2_STORE_CM"]
         fast_epi = _choice(S2_FAST_EPI, S2_FAST_EPI_BY_CASE, plan.case)
+        if bf16_rows:
+            fast_epi = BF16_ROWS["S2_FAST_EPI"]
         if (
             fast_epi in (1, 2, 3, 4, 5)
             and config.get("_reduce_store_cache_modifier") is not None
@@ -6025,9 +6077,13 @@ def moe(plan):
     red_block = _choice(RED_BLOCK, RED_BLOCK_BY_CASE, plan.case)
     if red_block:
         rkw["block_threads"] = red_block
-    if _choice(RED_NT, RED_NT_BY_CASE, plan.case):
+    if BF16_ROWS["RED_NT"] if bf16_rows else _choice(RED_NT, RED_NT_BY_CASE, plan.case):
         rkw["streaming_loads"] = True
-    if _choice(RED_NT_STORE, RED_NT_STORE_BY_CASE, plan.case):
+    if (
+        BF16_ROWS["RED_NT_STORE"]
+        if bf16_rows
+        else _choice(RED_NT_STORE, RED_NT_STORE_BY_CASE, plan.case)
+    ):
         rkw["nt_store"] = True
     _dispatch(_reduction(tuple(sorted(rkw.items()))), *plan.reduce_args)
 
@@ -6049,18 +6105,34 @@ from aiter.ops.flydsl.kernels import mxmoe_dispatcher as _mxd
 from aiter.ops.flydsl.kernels.tensor_shim import ptr_arg as _ptr_arg
 
 _D, _E, _TOPK, _INTER, _PAD = 5120, 385, 7, 640, 64
+# the build arguments of the served reduction, by the format of the route rows
 _REDUCE_KWARGS = {
-    "topk": _TOPK,
-    "model_dim": _D,
-    "dtype_str": "bf16",
-    "use_mask": False,
-    "num_experts": 0,
-    "skip_dropped": False,
-    "out_dtype_str": "bf16",
-    "use_weight": False,
-    "scale_blk": None,
-    "pitch_align": None,
-    "streaming_loads": False,
+    "bf16": {
+        "topk": _TOPK,
+        "model_dim": _D,
+        "dtype_str": "bf16",
+        "use_mask": False,
+        "num_experts": 0,
+        "skip_dropped": False,
+        "out_dtype_str": "bf16",
+        "use_weight": False,
+        "scale_blk": None,
+        "pitch_align": None,
+        "streaming_loads": False,
+    },
+    "fp8": {
+        "topk": _TOPK,
+        "model_dim": _D,
+        "dtype_str": "fp8",
+        "use_mask": False,
+        "num_experts": 0,
+        "skip_dropped": False,
+        "out_dtype_str": "bf16",
+        "use_weight": True,
+        "scale_blk": 32,
+        "pitch_align": 64,
+        "streaming_loads": False,
+    },
 }
 _tls = threading.local()
 _workspaces = {}
@@ -6112,7 +6184,7 @@ def _served_stage1_kwargs(rows):
     }
 
 
-def _served_stage2_config(rows):
+def _served_stage2_config(rows, rows_format):
     block_m = 64 if _bucket(rows) == 2048 else 32
     return {
         "BM": block_m,
@@ -6132,7 +6204,7 @@ def _served_stage2_config(rows):
         "g2_ascale_pf": True,
         "g2_spart": 402,
         "g2_bf16_lds": True,
-        "out_dtype": "bf16",
+        "out_dtype": rows_format,
         "enable_bias": False,
         "g2_prefetch_ids": False,
         "use_valid_token_count": False,
@@ -6177,12 +6249,13 @@ def _flush():
 
 
 # What a launcher is, by id (the builders of aiter keep every launcher alive): the bucket
-# whose served stage 1 it is or None, and whether it is the served stage 2 of a bucket.
+# whose served stage 1 it is or None, and the route-row format ("bf16" or "fp8") with which
+# it is the served stage 2 of a bucket or None.
 _stage1_of = {}
 _stage2_of = {}
 _plans = {}
-_reduce_exe = None
-# rows -> the launches of a call of that many rows, or False: ask moe(plan) every time
+_reduce_exes = {}
+# (rows, route-row format) -> the launches of such a call, or False: ask moe(plan) every time
 _launches = {}
 _first_call_lock = threading.Lock()
 
@@ -6200,12 +6273,14 @@ def _stage1_bucket(exe):
     return _stage1_of[key]
 
 
-def _is_stage2(launch, bucket):
+def _stage2_format(launch, bucket):
     key = (id(launch), bucket)
     if key not in _stage2_of:
         g2_key = next((k for k, v in _mxd.G2_CACHE.items() if v is launch), None)
-        _stage2_of[key] = g2_key is not None and dict(zip(G2_KEY, g2_key)) == (
-            _served_stage2_config(bucket)
+        config = dict(zip(G2_KEY, g2_key)) if g2_key is not None else None
+        _stage2_of[key] = next(
+            (f for f in _REDUCE_KWARGS if config == _served_stage2_config(bucket, f)),
+            None,
         )
     return _stage2_of[key]
 
@@ -6259,7 +6334,6 @@ def _first_call(plan):
 def _mk_hook(exe, args):
     """moe_kernels._run_compiled: hold a matching stage-1 launch; on the reduction launch of
     a call whose stage 1 and stage 2 are held, launch the call with the kernels of this file."""
-    global _reduce_exe
     held = getattr(_tls, "held", None)
     if held is None:
         bucket = _stage1_bucket(exe)
@@ -6274,20 +6348,23 @@ def _mk_hook(exe, args):
                 return None
         return _before[0](exe, args)
     if len(held) == 2:
-        if _reduce_exe is None:
-            _reduce_exe = _moe_reduce.compile_moe_reduction(**_REDUCE_KWARGS)
+        rows_format = held[1][0]
+        if rows_format not in _reduce_exes:
+            _reduce_exes[rows_format] = _moe_reduce.compile_moe_reduction(
+                **_REDUCE_KWARGS[rows_format]
+            )
         rows = held[0][2][11]
-        if exe is _reduce_exe and args[5] == rows:
+        if exe is _reduce_exes[rows_format] and args[5] == rows:
             _tls.held = None
             bucket = _bucket(rows)
-            if bucket not in _plans:
-                _plans[bucket] = (
+            if (bucket, rows_format) not in _plans:
+                _plans[bucket, rows_format] = (
                     _served_stage1_kwargs(rows),
-                    _served_stage2_config(rows),
+                    _served_stage2_config(rows, rows_format),
                 )
-            s1_kwargs, s2_config = _plans[bucket]
+            s1_kwargs, s2_config = _plans[bucket, rows_format]
             s1_args, s2_args, workspace = held[0][2], held[1][2], _workspace()[1]
-            launches = _launches.get(rows)
+            launches = _launches.get((rows, rows_format))
             if launches:
                 for launcher, which in launches:
                     if which == "s1":
@@ -6313,15 +6390,15 @@ def _mk_hook(exe, args):
                 s1_args=s1_args,
                 s2_config=s2_config,
                 s2_args=s2_args,
-                reduce_kwargs=_REDUCE_KWARGS,
+                reduce_kwargs=_REDUCE_KWARGS[rows_format],
                 reduce_args=args,
                 workspace=workspace,
             )
             if launches is None:
-                _launches[rows] = _first_call(plan)
+                _launches[rows, rows_format] = _first_call(plan)
             else:
                 moe(plan)
-            _count("launched", bucket)
+            _count("launched", f"{bucket} {rows_format}")
             return None
     _flush()
     return _mk_hook(exe, args)
@@ -6331,13 +6408,11 @@ def _mxd_hook(launch, *args, **kwargs):
     """mxmoe_dispatcher.run_compiled: hold the stage-2 launch that follows a held stage 1."""
     held = getattr(_tls, "held", None)
     if held is not None:
-        if (
-            len(held) == 1
-            and not kwargs
-            and _is_stage2(launch, _bucket(held[0][2][11]))
-        ):
-            held.append(("s2", launch, args))
-            return None
+        if len(held) == 1 and not kwargs:
+            rows_format = _stage2_format(launch, _bucket(held[0][2][11]))
+            if rows_format is not None:
+                held.append((rows_format, launch, args))
+                return None
         _flush()
     return _before[1](launch, *args, **kwargs)
 

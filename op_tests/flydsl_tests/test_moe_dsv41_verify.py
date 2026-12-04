@@ -5,12 +5,14 @@
 The DeepSeek-V4.1-Flash TP4 MoE call (MXFP8 x MXFP4, hidden 5120, intermediate 640 with 64
 padding, 385 experts, top-7) is run by aiter.fused_moe as served and again with
 moe_dsv41_verify enabled, on random weights, for row counts in and around the 257 to 2,048
-rows that the module takes and for three kinds of routing.
+rows that the module takes, for three kinds of routing, and for both formats in which
+stage 2 stores the route rows (bf16, and MXFP8 with AITER_FLYDSL_STAGE2_FP8=1).
 
     python op_tests/flydsl_tests/test_moe_dsv41_verify.py
     pytest op_tests/flydsl_tests/test_moe_dsv41_verify.py
 """
 
+import contextlib
 import os
 
 # as the serving image sets them: the stage-1 builds of this shape quantize exactly
@@ -41,6 +43,8 @@ ROWS_TAKEN = (
 ROWS_PASSED_ON = (64, 256, 2049)
 # popularity skew of the routed experts: nearly all touched, as on verify steps, few
 SKEWS = (0.0, 0.5526, 3.0)
+# the route rows of stage 2: bf16, or MXFP8 (AITER_FLYDSL_STAGE2_FP8=1)
+ROUTE_ROWS = ("bf16", "fp8")
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
@@ -103,7 +107,26 @@ def _call(weights, x, topk_weights, topk_ids):
     )
 
 
-def _compare(weights, rows, skew, seed, verify):
+@contextlib.contextmanager
+def _route_rows(rows_format):
+    """fused_moe reads AITER_FLYDSL_STAGE2_FP8 on every call."""
+    before = os.environ.get("AITER_FLYDSL_STAGE2_FP8")
+    os.environ["AITER_FLYDSL_STAGE2_FP8"] = "1" if rows_format == "fp8" else "0"
+    try:
+        yield
+    finally:
+        if before is None:
+            del os.environ["AITER_FLYDSL_STAGE2_FP8"]
+        else:
+            os.environ["AITER_FLYDSL_STAGE2_FP8"] = before
+
+
+def _compare(weights, rows, skew, seed, verify, rows_format="bf16"):
+    with _route_rows(rows_format):
+        return _compare_calls(weights, rows, skew, seed, verify)
+
+
+def _compare_calls(weights, rows, skew, seed, verify):
     """(launches made by the module, whether the output bits are those of the served call,
     whether a CUDA graph of the call with the module gives them too).
 
@@ -149,23 +172,29 @@ def weights():
     return _weights()
 
 
+@pytest.mark.parametrize("rows_format", ROUTE_ROWS)
 @pytest.mark.parametrize("rows", ROWS_TAKEN)
-def test_same_bits(weights, rows):
+def test_same_bits(weights, rows, rows_format):
     from aiter.ops.flydsl.kernels import moe_dsv41_verify as verify
 
     for skew in SKEWS:
-        launched, same, in_graph, repeats = _compare(weights, rows, skew, 1, verify)
+        launched, same, in_graph, repeats = _compare(
+            weights, rows, skew, 1, verify, rows_format
+        )
         assert repeats, (rows, skew)
         assert launched == 2, (rows, skew, launched)
         assert same and in_graph, (rows, skew, same, in_graph)
         assert verify.workspace_clean(), (rows, skew)
 
 
+@pytest.mark.parametrize("rows_format", ROUTE_ROWS)
 @pytest.mark.parametrize("rows", ROWS_PASSED_ON)
-def test_other_rows_are_passed_on(weights, rows):
+def test_other_rows_are_passed_on(weights, rows, rows_format):
     from aiter.ops.flydsl.kernels import moe_dsv41_verify as verify
 
-    launched, same, in_graph, _ = _compare(weights, rows, SKEWS[1], 1, verify)
+    launched, same, in_graph, _ = _compare(
+        weights, rows, SKEWS[1], 1, verify, rows_format
+    )
     assert launched == 0, (rows, launched)
     assert same and in_graph, (rows, same, in_graph)
 
@@ -175,22 +204,24 @@ if __name__ == "__main__":
 
     w = _weights()
     failed = 0
-    for rows in ROWS_TAKEN + ROWS_PASSED_ON:
-        for skew in SKEWS:
-            for seed in (1, 2):
-                launched, same, in_graph, repeats = _compare(
-                    w, rows, skew, seed, verify
-                )
-                taken = rows in ROWS_TAKEN
-                ok = launched == (2 if taken else 0) and same and in_graph
-                ok = ok and verify.workspace_clean() and (repeats or not taken)
-                failed += not ok
-                print(
-                    f"{'ok  ' if ok else 'FAIL'} rows {rows:5d} skew {skew:<6} seed {seed}: "
-                    f"launches by the module {launched}, same bits {same}, "
-                    f"in a CUDA graph {in_graph}"
-                    + ("" if repeats else " (served calls differ from each other)"),
-                    flush=True,
-                )
+    for rows_format in ROUTE_ROWS:
+        for rows in ROWS_TAKEN + ROWS_PASSED_ON:
+            for skew in SKEWS:
+                for seed in (1, 2):
+                    launched, same, in_graph, repeats = _compare(
+                        w, rows, skew, seed, verify, rows_format
+                    )
+                    taken = rows in ROWS_TAKEN
+                    ok = launched == (2 if taken else 0) and same and in_graph
+                    ok = ok and verify.workspace_clean() and (repeats or not taken)
+                    failed += not ok
+                    print(
+                        f"{'ok  ' if ok else 'FAIL'} {rows_format:4} rows {rows:5d} "
+                        f"skew {skew:<6} seed {seed}: "
+                        f"launches by the module {launched}, same bits {same}, "
+                        f"in a CUDA graph {in_graph}"
+                        + ("" if repeats else " (served calls differ from each other)"),
+                        flush=True,
+                    )
     print(f"{failed} failed")
     raise SystemExit(1 if failed else 0)
