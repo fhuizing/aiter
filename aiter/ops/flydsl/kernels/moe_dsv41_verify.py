@@ -6379,16 +6379,16 @@ FUSE_S1_LNT_BY_CASE = {}
 # block of an expert
 S1_LNT_2L = 1
 S1_LNT_2L_VALUES = [0, 1]
-S1_LNT_2L_BY_CASE = {}
+S1_LNT_2L_BY_CASE = {"prev": 0}
 # Stage-1 build choices. 9 keeps what the served configuration has for the row count:
 # waves per SIMD 2 up to 512 rows and 3 above; XCD swizzle 1, 4, 1 and the cache bits
 # of the weight loads 2, 0, 0 at 384, 768 and 1,536 rows.
 S1_WAVES_PER_EU = 2
 S1_WAVES_PER_EU_VALUES = [2, 3, 4, 9]
-S1_WAVES_PER_EU_BY_CASE = {}
+S1_WAVES_PER_EU_BY_CASE = {"prev": 9}
 S1_XCD_SWIZZLE = 1
 S1_XCD_SWIZZLE_VALUES = [0, 1, 4, 9]
-S1_XCD_SWIZZLE_BY_CASE = {}
+S1_XCD_SWIZZLE_BY_CASE = {"prev": 9}
 S1_B_NT = 9
 S1_B_NT_VALUES = [0, 2, 9]
 S1_B_NT_BY_CASE = {}
@@ -6467,12 +6467,12 @@ S2_LAST_NT_BY_CASE = {"768xhot": 7, "1536xhot": 7}
 # the block count, not after its test (1), or after it (0)
 S2_EARLY_EID = 1
 S2_EARLY_EID_VALUES = [0, 1]
-S2_EARLY_EID_BY_CASE = {}
+S2_EARLY_EID_BY_CASE = {"prev": 0}
 # Stage-1 tile order above 1,024 rows: runs of this many blocks per XCD dealt round-robin,
 # without the wait for the valid block count (0: the served XCD remap)
 S1_XCD_CHUNK = 1
 S1_XCD_CHUNK_VALUES = [0, 1, 4, 16]
-S1_XCD_CHUNK_BY_CASE = {"1536xhot": 4}
+S1_XCD_CHUNK_BY_CASE = {"1536xhot": 4, "prev": 0}
 # The same at 513 to 1,024 rows (two-launch path, no half skip): 0 keeps the served remap
 # that waits for the valid block count
 S1_XCD_CHUNK_LOW = 0
@@ -6532,11 +6532,11 @@ RED_NT_STORE_BY_CASE = {}
 # Reduction kernel arguments preloaded into SGPRs (dwords, 0 off)
 RED_KARG = 11
 RED_KARG_VALUES = [0, 11]
-RED_KARG_BY_CASE = {}
+RED_KARG_BY_CASE = {"prev": 0}
 # Reduction scale bytes as buffer loads with the route in soffset (1) or global loads (0)
 RED_SC_BUF = 1
 RED_SC_BUF_VALUES = [0, 1]
-RED_SC_BUF_BY_CASE = {}
+RED_SC_BUF_BY_CASE = {"prev": 0}
 
 # With bf16 route rows (the stage-2 build has out_dtype="bf16"), the five choices above
 # that are off or at aiter's value because their code handles bf16 rows only.
@@ -6890,6 +6890,17 @@ def _bucket(rows):
     return 512 if rows <= 512 else 1024 if rows <= 1024 else 2048
 
 
+def _case(rows):
+    """The key of the _BY_CASE values of part 5 for a call: the row count at which the
+    values of its range were searched, and "prev" above 1,536 rows, where the values
+    before that search stay (it gained nothing there)."""
+    if rows <= 512:
+        return "384xhot"
+    if rows <= 1024:
+        return "768xhot"
+    return "1536xhot" if rows <= 1536 else "prev"
+
+
 def _served_stage1_kwargs(rows):
     tile_m, waves, b_nt, xcd = {
         512: (32, 2, 2, 1),
@@ -7131,7 +7142,7 @@ def _mk_hook(exe, args):
                 _count("launched")
                 return None
             plan = types.SimpleNamespace(
-                case="",
+                case=_case(rows),
                 rows=rows,
                 s1_kwargs=s1_kwargs,
                 s1_args=s1_args,
