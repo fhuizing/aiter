@@ -132,6 +132,9 @@ _FUSED_S12_BUILT = {}
 # Trace-time switch of the stage-1 body: when > 0, the body skips the A LDS reads
 # and the MFMAs of the 16-row groups at and above this index (rows of padding).
 _S1_MLIVE = [0]
+# trace-time: the expert id of a one-launch stage-2 tile and of the next block, loaded
+# by the fused kernel before its poll (empty outside it)
+_FUSED_PRE = {}
 
 
 def _block_id(axis):
@@ -214,8 +217,12 @@ def compile_mixed_moe_gemm1_common(
     b_prefetch_depth: int = 1,
     a_pad_oob: int = 0,
     half_dead_skip: int = 0,
+    xcd_chunk: int = 0,
     s1_b0_late: int = 0,
     s1_a_ring3: int = 0,
+    bs_nt: int = 0,
+    karg_preload: int = 0,
+    b_lnt: int = 0,
 ):
     """Compile stage1 kernel: act(X @ W_gate.T, X @ W_up.T) -> [tokens*topk, inter_dim].
 
@@ -313,12 +320,12 @@ def compile_mixed_moe_gemm1_common(
         raise ValueError("mock_gate_only requires k_batch > 1 (split-K)")
     if is_splitk:
         k_per_batch = model_dim // k_batch
-        assert model_dim % k_batch == 0, (
-            f"model_dim={model_dim} not divisible by k_batch={k_batch}"
-        )
-        assert k_per_batch % tile_k == 0, (
-            f"K_per_batch={k_per_batch} not divisible by tile_k={tile_k}"
-        )
+        assert (
+            model_dim % k_batch == 0
+        ), f"model_dim={model_dim} not divisible by k_batch={k_batch}"
+        assert (
+            k_per_batch % tile_k == 0
+        ), f"K_per_batch={k_per_batch} not divisible by tile_k={tile_k}"
 
         out_dtype = "bf16"
     else:
@@ -384,8 +391,12 @@ def compile_mixed_moe_gemm1_common(
         + (f"_bd{b_prefetch_depth}" if b_prefetch_depth != 1 else "")
         + ("_apo" if a_pad_oob else "")
         + ("_hds" if half_dead_skip and tile_m >= 64 else "")
+        + (f"_xch{xcd_chunk}" if xcd_chunk else "")
         + ("_b0l" if s1_b0_late else "")
         + ("_ar3" if s1_a_ring3 else "")
+        + (f"_bsnt{bs_nt}" if bs_nt else "")
+        + (f"_kp{karg_preload}" if karg_preload else "")
+        + ((f"_blnt{b_lnt}" if b_lnt > 1 else "_blnt") if b_lnt and b_nt else "")
     ).replace("-", "_")
 
     cshuffle_elem_bytes = 4 if need_quant else (4 if out_is_f32 else 2)
@@ -660,7 +671,23 @@ def compile_mixed_moe_gemm1_common(
                 numids_rsrc, fx.Int32(0), vec_width=1, dtype=T.i32
             )
 
-            if const_expr(xcd_swizzle > 0):
+            if const_expr(xcd_chunk > 0):
+                # Runs of xcd_chunk blocks (all their n tiles) per XCD, the runs
+                # dealt round-robin to the XCDs: no wait for num_valid before the
+                # expert id load. A bijection on the grid (the rest keeps its id).
+                grid_x = fx.Index(_grid_dim("x"))
+                grid_y = fx.Index(_grid_dim("y"))
+                lin = bx_persist * grid_x + by
+                cw = grid_x * xcd_chunk
+                sup = cw * 8
+                nfull = (grid_y * grid_x) // sup * sup
+                xq = lin % 8
+                inx = lin // 8
+                tl = (inx // cw) * sup + xq * cw + inx % cw
+                tl = (lin < nfull).select(tl, lin)
+                bx_persist = tl // grid_x
+                by = tl % grid_x
+            elif const_expr(xcd_swizzle > 0):
                 num_xcds = 8
                 # Use the launch dimensions, including the stage2 tail padding.
                 grid_x = fx.Index(_grid_dim("x"))
@@ -788,7 +815,9 @@ def compile_mixed_moe_gemm1_common(
             bx = bx_m = bx_m_i32 = blk_valid = upper_half_dead = None
             expert_i32 = expert_idx = exp_valid = is_shared_expert = None
 
-            def moe_gemm1_body(shared_b: bool = False):
+            def moe_gemm1_body(shared_b: bool = False, b_nt_body=None, bs_nt_body=None):
+                body_b_nt = b_nt if b_nt_body is None else b_nt_body
+                body_bs_nt = bs_nt if bs_nt_body is None else bs_nt_body
                 body_k_base_idx = k_base_idx
                 body_lds_x_pong = lds_x_pong
                 body_lds_x_ping = lds_x_ping
@@ -1017,7 +1046,7 @@ def compile_mixed_moe_gemm1_common(
                             vec_elems=vec_elems,
                             elem_bytes=b_elem_bytes,
                             offset_in_bytes=(b_elem_bytes == 1),
-                            cache_modifier=b_nt,
+                            cache_modifier=body_b_nt,
                         )
                         b_i64x2 = fx.Vector(b16).bitcast(i64_t)
                         return (
@@ -1193,7 +1222,7 @@ def compile_mixed_moe_gemm1_common(
                                 gate_scale_bases[ni] + k_off,
                                 vec_width=1,
                                 dtype=T.i32,
-                                cache_modifier=0,
+                                cache_modifier=body_bs_nt,
                             )
                             gs = rearrange_b_scale(gs)
                             gate_b_scale.append(fx.Vector.from_elements([gs], i32_t))
@@ -1205,7 +1234,7 @@ def compile_mixed_moe_gemm1_common(
                                     up_scale_bases[ni] + k_off,
                                     vec_width=1,
                                     dtype=T.i32,
-                                    cache_modifier=0,
+                                    cache_modifier=body_bs_nt,
                                 )
                                 us = rearrange_b_scale(us)
                                 up_b_scale.append(fx.Vector.from_elements([us], i32_t))
@@ -1695,7 +1724,7 @@ def compile_mixed_moe_gemm1_common(
                                         gate_scale_bases[gs_ni] + ku_off,
                                         vec_width=1,
                                         dtype=T.i32,
-                                        cache_modifier=0,
+                                        cache_modifier=body_bs_nt,
                                     )
                                     new_gs_list.append(rearrange_b_scale(gs_raw))
                                 if const_expr(not single_b_pipe):
@@ -1705,7 +1734,7 @@ def compile_mixed_moe_gemm1_common(
                                             up_scale_bases[us_ni] + ku_off,
                                             vec_width=1,
                                             dtype=T.i32,
-                                            cache_modifier=0,
+                                            cache_modifier=body_bs_nt,
                                         )
                                         new_us_list.append(rearrange_b_scale(us_raw))
 
@@ -2910,6 +2939,23 @@ def compile_mixed_moe_gemm1_common(
                         lds_out_split=lds_out_B,
                     )
 
+            def _lnt_body():
+                # trace-time: the body, with nt weight loads only on the last block
+                # of an expert when b_lnt is set
+                if b_lnt and b_nt:
+                    is_last_b = blk_last
+
+                    @flyc.jit
+                    def _sel():
+                        if is_last_b:
+                            moe_gemm1_body()
+                        else:
+                            moe_gemm1_body(b_nt_body=0)
+
+                    _sel()
+                else:
+                    moe_gemm1_body()
+
             @flyc.jit
             def _gemm1_dispatch():
                 if blk_valid and exp_valid:
@@ -2921,16 +2967,26 @@ def compile_mixed_moe_gemm1_common(
                     elif const_expr(half_dead_body):
                         if upper_half_dead:
                             _S1_MLIVE[0] = tile_m // 32
-                            moe_gemm1_body()
+                            _lnt_body()
                             _S1_MLIVE[0] = 0
                         else:
-                            moe_gemm1_body()
+                            _lnt_body()
+                    elif const_expr(b_lnt and b_nt):
+                        # nt weight loads only on the last block of an expert: the
+                        # blocks before it leave the weights in L2 for the next one
+                        if blk_last:
+                            moe_gemm1_body(bs_nt_body=(2 if b_lnt >= 2 else None))
+                        else:
+                            moe_gemm1_body(b_nt_body=0)
                     else:
                         moe_gemm1_body()
+
+            blk_last = None
 
             def _persist_iter(mi_p):
                 nonlocal bx, bx_m, bx_m_i32, blk_valid, upper_half_dead
                 nonlocal expert_i32, expert_idx, exp_valid, is_shared_expert
+                nonlocal blk_last
                 bx = bx_persist * c_pm + mi_p
                 bx_m = bx * sort_block_m
                 bx_m_i32 = fx.Int32(bx_m)
@@ -2940,6 +2996,16 @@ def compile_mixed_moe_gemm1_common(
                 )
                 expert_idx = fx.Index(expert_i32)
                 exp_valid = fx.Uint32(expert_i32) < fx.Uint32(experts)
+                if const_expr(b_lnt and b_nt):
+                    nxt_i32 = buffer_ops.buffer_load(
+                        expert_rsrc, bx + fx.Index(1), vec_width=1, dtype=T.i32
+                    )
+                    lst_i = (fx.Int32(nxt_i32) != fx.Int32(expert_i32)).select(
+                        fx.Int32(1), fx.Int32(0)
+                    )
+                    blk_last = fx.Int32(
+                        rocdl.readfirstlane(T.i32, _to_raw(lst_i))
+                    ) != fx.Int32(0)
                 if const_expr(half_dead_body):
                     # Padding comes last in a block: the upper half is all padding
                     # when its first row is padding.
@@ -3018,6 +3084,101 @@ def compile_mixed_moe_gemm1_common(
                 i32_n_in,
                 i32_k_in,
                 i32_size_expert_ids_in,
+                f32_situ_beta,
+                f32_situ_beta_rcp,
+                f32_situ_linear_beta,
+                f32_situ_linear_beta_rcp,
+                f32_swiglu_limit,
+            )
+
+    elif karg_preload:
+        # the arguments of the head first, so that the preloaded SGPRs hold them
+        @flyc.kernel(name=module_name, known_block_size=[total_threads, 1, 1])
+        def moe_gemm1_kp(
+            arg_num_valid_ids: fx.Pointer,
+            i32_tokens_in: fx.Int32,
+            i32_n_in: fx.Int32,
+            i32_k_in: fx.Int32,
+            i32_size_expert_ids_in: fx.Int32,
+            arg_expert_ids: fx.Pointer,
+            arg_sorted_token_ids: fx.Pointer,
+            arg_x: fx.Pointer,
+            arg_scale_x: fx.Pointer,
+            arg_w: fx.Pointer,
+            arg_scale_w: fx.Pointer,
+            arg_out: fx.Pointer,
+            arg_sorted_weights: fx.Pointer,
+            arg_bias: fx.Pointer,
+            arg_out_scale_sorted: fx.Pointer,
+            f32_situ_beta: fx.Float32,
+            f32_situ_beta_rcp: fx.Float32,
+            f32_situ_linear_beta: fx.Float32,
+            f32_situ_linear_beta_rcp: fx.Float32,
+            f32_swiglu_limit: fx.Float32,
+        ):
+            _emit_moe_gemm1(
+                arg_out,
+                arg_x,
+                arg_w,
+                arg_scale_x,
+                arg_scale_w,
+                arg_w,
+                arg_scale_w,
+                arg_sorted_token_ids,
+                arg_expert_ids,
+                arg_sorted_weights,
+                arg_num_valid_ids,
+                arg_bias,
+                arg_out_scale_sorted,
+                i32_tokens_in,
+                i32_n_in,
+                i32_k_in,
+                i32_size_expert_ids_in,
+                f32_situ_beta,
+                f32_situ_beta_rcp,
+                f32_situ_linear_beta,
+                f32_situ_linear_beta_rcp,
+                f32_swiglu_limit,
+            )
+
+        def moe_gemm1(
+            arg_out,
+            arg_x,
+            arg_w,
+            arg_scale_x,
+            arg_scale_w,
+            arg_sorted_token_ids,
+            arg_expert_ids,
+            arg_sorted_weights,
+            arg_num_valid_ids,
+            arg_bias,
+            arg_out_scale_sorted,
+            i32_tokens_in,
+            i32_n_in,
+            i32_k_in,
+            i32_size_expert_ids_in,
+            f32_situ_beta,
+            f32_situ_beta_rcp,
+            f32_situ_linear_beta,
+            f32_situ_linear_beta_rcp,
+            f32_swiglu_limit,
+        ):
+            return moe_gemm1_kp(
+                arg_num_valid_ids,
+                i32_tokens_in,
+                i32_n_in,
+                i32_k_in,
+                i32_size_expert_ids_in,
+                arg_expert_ids,
+                arg_sorted_token_ids,
+                arg_x,
+                arg_scale_x,
+                arg_w,
+                arg_scale_w,
+                arg_out,
+                arg_sorted_weights,
+                arg_bias,
+                arg_out_scale_sorted,
                 f32_situ_beta,
                 f32_situ_beta_rcp,
                 f32_situ_linear_beta,
@@ -3323,6 +3484,10 @@ def compile_mixed_moe_gemm1_common(
         "kwargs": _fused_s12_kwargs,
         "lds_bytes": pong_field_bytes + ping_field_bytes,
     }
+    if karg_preload:
+        launch_mixed_moe_gemm1.compile_hints.setdefault("llvm_options", {})[
+            "amdgpu-kernarg-preload-count"
+        ] = int(karg_preload)
     return launch_mixed_moe_gemm1
 
 
@@ -3399,7 +3564,7 @@ def _atomic(op, addr, val):
     )
 
 
-def _counter_hooks(ws, tid, producers, consumers):
+def _counter_hooks(ws, tid, producers, consumers, experts=None):
     """Trace-time helpers on the workspace at `ws` (i64).
 
     producers / consumers are the i32 tile counts per sort block.
@@ -3437,6 +3602,28 @@ def _counter_hooks(ws, tid, producers, consumers):
         _wait()
         gpu.barrier()
 
+    def s2_wait_pre(blk, e_raw):
+        # the first read of the counter goes out without waiting for the expert id
+        # (a block of an invalid expert has no producers: it is not waited for)
+        is0 = tid == fx.Int32(0)
+        addr = ws + fx.Int64(fx.Int32(blk)) * fx.Int64(STRIDE)
+
+        @flyc.jit
+        def _wait():
+            if is0:
+                v = _atomic(llvm.AtomicBinOp.add, addr, 0)
+                ok = fx.Uint32(e_raw) < fx.Uint32(experts)
+                n = fx.Int32(0)
+                while ok & (v < producers) & (n < fx.Int32(SPIN_MAX)):
+                    rocdl.s_sleep(1)
+                    v = _atomic(llvm.AtomicBinOp.add, addr, 0)
+                    n = n + fx.Int32(1)
+                if ok & (v < producers):
+                    _atomic(llvm.AtomicBinOp.add, ws + fx.Int64(ERR_OFF), 1)
+
+        _wait()
+        gpu.barrier()
+
     def s2_done(blk, blk_valid, exp_valid):
         ok = fx.Boolean(blk_valid) & fx.Boolean(exp_valid) & (tid == fx.Int32(0))
         addr = ws + fx.Int64(fx.Int32(blk)) * fx.Int64(STRIDE)
@@ -3451,6 +3638,8 @@ def _counter_hooks(ws, tid, producers, consumers):
 
         _retire()
 
+    if experts is not None:
+        return s1_done, s2_wait, s2_done, s2_wait_pre
     return s1_done, s2_wait, s2_done
 
 
@@ -3511,10 +3700,25 @@ class _Composed:
 
 
 @functools.cache
-def _build_v2(id1, key2, occ, s2_store_cm=None, s2_fast_epi=None, s2_deep=None):
+def _build_v2(
+    id1,
+    key2,
+    occ,
+    s2_store_cm=None,
+    s2_fast_epi=None,
+    s2_deep=None,
+    s2_b_cm=0,
+    s2_order=0,
+):
     m1, lds_target = _stage1_body(_FUSED_S12_BUILT[id1], occ)
     k = dict(zip(G2_KEY, key2))
     deep_kw = {} if s2_deep is None else {"g2_astages": 1, "g2_bdepth": s2_deep}
+    if s2_b_cm and FUSE_S2_LNT and s2_deep is not None:
+        # nt only on the last block of an expert (most experts have one block): the
+        # blocks before it leave their weights in L2 for the next block
+        deep_kw["g2_lastnt"] = FUSE_S2_LNT
+    elif s2_b_cm:
+        deep_kw["g2_b_cm"] = s2_b_cm
     comp = compile_gemm2_a4w4_port(
         **deep_kw,
         _reduce_store_cache_modifier=s2_store_cm,
@@ -3544,21 +3748,69 @@ def _build_v2(id1, key2, occ, s2_store_cm=None, s2_fast_epi=None, s2_deep=None):
         K_VALID=k["K_VALID"],
         _composition=_Composed,
     )
+    # experts with more than one block: weight loads without nt (their re-reads hit L2)
+    comp_multi = None
+    if s2_b_cm and FUSE_S2_NT_SINGLE_ONLY:
+        comp_multi = compile_gemm2_a4w4_port(
+            **{**deep_kw, "g2_b_cm": 0},
+            _reduce_store_cache_modifier=s2_store_cm,
+            g2_fast_epi=s2_fast_epi,
+            **{name_: k[name_] for name_ in G2_KEY},
+            _composition=_Composed,
+        )
     emit1, grid1, tile2, storage2 = m1["emit"], m1["grid"], comp.tile, comp.storage
+    tile2_multi = comp_multi.tile if comp_multi is not None else None
     BM, BN, E = k["BM"], k["BN"], m1["kwargs"]["experts"]
     gnum, m01 = (
         (k["g2_spart"] // 100, k["g2_spart"] % 100) if k["g2_spart"] > 0 else (0, 0)
     )
     cache_tag = (
-        VERSION,
-        occ,
-        m1["module_name"],
-        repr(sorted(m1["kwargs"].items())),
-        comp.module_name,
+        (
+            VERSION,
+            occ,
+            m1["module_name"],
+            repr(sorted(m1["kwargs"].items())),
+            comp.module_name,
+        )
+        + ((comp_multi.module_name,) if comp_multi is not None else ())
+        + (("ord", s2_order) if s2_order else ())
+        + (("wpe", occ) if FUSE_S2_HSKIP else ())
+        + (("kp", FUSE_KARG_PRELOAD, "hfirst") if FUSE_KARG_PRELOAD else ("hfirst",))
+        + (("epre",) if FUSE_S2_EPRE else ())
     )
     name = "moe_fused_s12v2_" + hashlib.md5(repr(cache_tag).encode()).hexdigest()[:12]
 
-    def tile_of(r, total_m, num_n):
+    def tile_of(r, total_m, num_n, xoff=None):
+        if const_expr(s2_order in (1, 2, 3)):
+            # Blocks in the order in which stage 1 finishes them: stage 1 (xcd
+            # swizzle 1) gives each of the 8 XCDs a contiguous range of blocks and
+            # runs them in order, so take position p of every range before p + 1.
+            eight = fx.Int32(8)
+            if const_expr(s2_order in (2, 3)):
+                # all n tiles of a block on one XCD: runs of num_n tiles dealt
+                # round-robin to the XCDs (the rest keeps its index)
+                xq = r % eight
+                inx = _udiv(r, eight)
+                cw = num_n
+                sup = cw * eight
+                nfull = _udiv(total_m * num_n, sup) * sup
+                ic = _udiv(inx, cw)
+                tl = ic * sup + xq * cw + (inx - ic * cw)
+                r = (r < nfull).select(tl, r)
+            j = _udiv(r, num_n)
+            n_ = r - j * num_n
+            qb = _udiv(total_m, eight)
+            rb = total_m - qb * eight
+            main = qb * eight
+            p = _udiv(j, eight)
+            x = j - p * eight
+            if const_expr(s2_order == 3):
+                # the range whose stage-1 tiles ran on this workgroup's XCD
+                x = (x + xoff) % eight
+            m_main = x * qb + (x < rb).select(x, rb) + p
+            x2 = j - main
+            m_tail = x2 * qb + x2 + qb
+            return (j < main).select(m_main, m_tail), n_
         if gnum > 0:  # the standalone kernel's spatially-local tile order
             return _spart_output_tile_index(r, total_m, num_n, gnum, m01)
         m = _udiv(r, num_n)
@@ -3566,21 +3818,25 @@ def _build_v2(id1, key2, occ, s2_store_cm=None, s2_fast_epi=None, s2_deep=None):
 
     @flyc.kernel(name=name, known_block_size=[256, 1, 1])
     def fused_v2(
+        a1_nv: fx.Pointer,
+        a1_eid: fx.Pointer,
+        q_cum: fx.Int64,
+        a_ws: fx.Pointer,
+        i1_inter: fx.Int32,
+        i1_nblk: fx.Int32,
+        j_hidden: fx.Int32,
+        q_eids: fx.Int64,
         a1_out: fx.Pointer,
         a1_x: fx.Pointer,
         a1_w: fx.Pointer,
         a1_sx: fx.Pointer,
         a1_sw: fx.Pointer,
         a1_sid: fx.Pointer,
-        a1_eid: fx.Pointer,
         a1_swt: fx.Pointer,
-        a1_nv: fx.Pointer,
         a1_bias: fx.Pointer,
         a1_osc: fx.Pointer,
         i1_tokens: fx.Int32,
-        i1_inter: fx.Int32,
         i1_k: fx.Int32,
-        i1_nblk: fx.Int32,
         f1_b: fx.Float32,
         f1_br: fx.Float32,
         f1_lb: fx.Float32,
@@ -3590,25 +3846,21 @@ def _build_v2(id1, key2, occ, s2_store_cm=None, s2_fast_epi=None, s2_deep=None):
         q_asc: fx.Int64,
         q_bq: fx.Int64,
         q_bsc: fx.Int64,
-        q_eids: fx.Int64,
-        q_cum: fx.Int64,
         q_stids: fx.Int64,
         q_sw: fx.Int64,
         q_bias: fx.Int64,
         j_m: fx.Int32,
         j_mmb: fx.Int32,
         j_inter: fx.Int32,
-        j_hidden: fx.Int32,
         q_out: fx.Int64,
-        a_ws: fx.Pointer,
     ):
         _ = cache_tag
         gx1, gy1 = (fx.Index(g) for g in grid1(i1_inter, i1_nblk))
         n1 = gx1 * gy1
         num_n = _udiv(j_hidden, BN)
         tid = fx.Int32(gpu.thread_id("x"))
-        s1_done, s2_wait, s2_done = _counter_hooks(
-            fx.Int64(ptrtoint(a_ws)), tid, fx.Int32(gx1), num_n
+        s1_done, s2_wait, s2_done, s2_wait_pre = _counter_hooks(
+            fx.Int64(ptrtoint(a_ws)), tid, fx.Int32(gx1), num_n, experts=E
         )
         bid = gpu.block_id("x")
         alloc = fx.SharedAllocator(static=False)
@@ -3655,31 +3907,103 @@ def _build_v2(id1, key2, occ, s2_store_cm=None, s2_fast_epi=None, s2_deep=None):
             wave = rocdl.readfirstlane(T.i32, _to_raw(tid // fx.Int32(64)))
             total_m = _udiv(fx.Int32(global_typed_ptr(q_cum, T.i32)[0]), BM)
             if r < total_m * num_n:
-                m, n = tile_of(r, total_m, num_n)
-                e_ok = fx.Uint32(
-                    fx.Int32(global_typed_ptr(q_eids, T.i32)[m])
-                ) < fx.Uint32(E)
-                s2_wait(m, e_ok, e_ok)
-                tile2(
-                    q_aq,
-                    q_asc,
-                    q_bq,
-                    q_bsc,
-                    q_eids,
-                    q_stids,
-                    q_sw,
-                    q_bias,
-                    q_out,
-                    m,
-                    n,
-                    lane,
-                    wave,
-                    j_m,
-                    j_mmb,
-                    j_inter,
-                    j_hidden,
-                    lds,
-                )
+                m, n = tile_of(r, total_m, num_n, fx.Int32(n1) % fx.Int32(8))
+                if const_expr(FUSE_S2_EPRE):
+                    # the expert ids load together with the poll's first read, and
+                    # the tile takes them instead of loading them after the barrier
+                    e_raw_ = fx.Int32(global_typed_ptr(q_eids, T.i32)[m])
+                    nxt_raw_ = fx.Int32(
+                        global_typed_ptr(q_eids, T.i32)[m + fx.Int32(1)]
+                    )
+                    s2_wait_pre(m, e_raw_)
+                    e_pre_ = rocdl.readfirstlane(T.i32, _to_raw(e_raw_))
+                    nxt_pre_ = rocdl.readfirstlane(T.i32, _to_raw(nxt_raw_))
+                    e_ok = fx.Uint32(fx.Int32(e_pre_)) < fx.Uint32(E)
+                    _FUSED_PRE.update(e=e_pre_, nxt=nxt_pre_)
+                else:
+                    e_ok = fx.Uint32(
+                        fx.Int32(global_typed_ptr(q_eids, T.i32)[m])
+                    ) < fx.Uint32(E)
+                if const_expr(tile2_multi is not None):
+                    e_here = fx.Int32(global_typed_ptr(q_eids, T.i32)[m])
+                    m_prev = (m > fx.Int32(0)).select(m - fx.Int32(1), m)
+                    m_next = (m + fx.Int32(1) < total_m).select(m + fx.Int32(1), m)
+                    e_prev = fx.Int32(global_typed_ptr(q_eids, T.i32)[m_prev])
+                    e_next = fx.Int32(global_typed_ptr(q_eids, T.i32)[m_next])
+                    multi_i = (
+                        ((m_prev != m) & (e_prev == e_here))
+                        | ((m_next != m) & (e_next == e_here))
+                    ).select(fx.Int32(1), fx.Int32(0))
+                    multi = fx.Int32(
+                        rocdl.readfirstlane(T.i32, _to_raw(multi_i))
+                    ) != fx.Int32(0)
+                if const_expr(not FUSE_S2_EPRE):
+                    s2_wait(m, e_ok, e_ok)
+                if const_expr(tile2_multi is not None):
+                    if multi:
+                        tile2_multi(
+                            q_aq,
+                            q_asc,
+                            q_bq,
+                            q_bsc,
+                            q_eids,
+                            q_stids,
+                            q_sw,
+                            q_bias,
+                            q_out,
+                            m,
+                            n,
+                            lane,
+                            wave,
+                            j_m,
+                            j_mmb,
+                            j_inter,
+                            j_hidden,
+                            lds,
+                        )
+                    else:
+                        tile2(
+                            q_aq,
+                            q_asc,
+                            q_bq,
+                            q_bsc,
+                            q_eids,
+                            q_stids,
+                            q_sw,
+                            q_bias,
+                            q_out,
+                            m,
+                            n,
+                            lane,
+                            wave,
+                            j_m,
+                            j_mmb,
+                            j_inter,
+                            j_hidden,
+                            lds,
+                        )
+                else:
+                    tile2(
+                        q_aq,
+                        q_asc,
+                        q_bq,
+                        q_bsc,
+                        q_eids,
+                        q_stids,
+                        q_sw,
+                        q_bias,
+                        q_out,
+                        m,
+                        n,
+                        lane,
+                        wave,
+                        j_m,
+                        j_mmb,
+                        j_inter,
+                        j_hidden,
+                        lds,
+                    )
+                _FUSED_PRE.clear()
                 gpu.barrier()
                 s2_done(m, e_ok, e_ok)
             _lds_rewind(alloc, lds_hi, True, lds_target)
@@ -3730,22 +4054,26 @@ def _build_v2(id1, key2, occ, s2_store_cm=None, s2_fast_epi=None, s2_deep=None):
         total = gx1 * gy1 + fx.Index(
             j_gb * fx.Int32(fx.Uint32(j_hidden) // fx.Uint32(BN))
         )
-        fused_v2(
+        launcher = fused_v2(
+            a1_nv,
+            a1_eid,
+            q_cum,
+            a_ws,
+            i1_inter,
+            i1_nblk,
+            j_hidden,
+            q_eids,
             a1_out,
             a1_x,
             a1_w,
             a1_sx,
             a1_sw,
             a1_sid,
-            a1_eid,
             a1_swt,
-            a1_nv,
             a1_bias,
             a1_osc,
             i1_tokens,
-            i1_inter,
             i1_k,
-            i1_nblk,
             f1_b,
             f1_br,
             f1_lb,
@@ -3755,19 +4083,31 @@ def _build_v2(id1, key2, occ, s2_store_cm=None, s2_fast_epi=None, s2_deep=None):
             q_asc,
             q_bq,
             q_bsc,
-            q_eids,
-            q_cum,
             q_stids,
             q_sw,
             q_bias,
             j_m,
             j_mmb,
             j_inter,
-            j_hidden,
             q_out,
-            a_ws,
-        ).launch(grid=(total, 1, 1), block=(256, 1, 1), stream=stream)
+        )
+        if const_expr(comp_multi is not None):
+            ctx = CompilationContext.get_current()
+            for op in ctx.gpu_module_body.operations:
+                if hasattr(op, "attributes") and op.OPERATION_NAME == "gpu.func":
+                    op.attributes["rocdl.waves_per_eu"] = convert_to_mlir_attr(int(occ))
+        launcher.launch(grid=(total, 1, 1), block=(256, 1, 1), stream=stream)
+        if const_expr(FUSE_S2_HSKIP):
+            ctx = CompilationContext.get_current()
+            for op in ctx.gpu_module_body.operations:
+                if hasattr(op, "attributes") and op.OPERATION_NAME == "gpu.func":
+                    op.attributes["rocdl.waves_per_eu"] = convert_to_mlir_attr(int(occ))
 
+    if FUSE_KARG_PRELOAD:
+        # the head's arguments come first in the signature: preload them into SGPRs
+        launch.compile_hints.setdefault("llvm_options", {})[
+            "amdgpu-kernarg-preload-count"
+        ] = int(FUSE_KARG_PRELOAD)
     return launch
 
 
@@ -4097,6 +4437,8 @@ def _gemm2_body_deep(
     reduce_store_cache_modifier,
     write_limit,
     B_DEPTH,
+    b_cm=0,
+    last_nt=False,
     c_lds_off=0,
     issue_a=None,
     m_live=None,
@@ -4104,10 +4446,12 @@ def _gemm2_body_deep(
     g2_defer_weight=False,
     g2_out_pitch_align=0,
     g2_scale_blk=8,
+    e_pre=None,
 ):
     """gemm2_body_v2 of aiter for one path only (fp8 A resident in LDS for every K tile,
     fp4 B, bf16 or MXFP8 route rows through the epilogue that _g2_epilog_dispatch picks),
-    with the B (weight) tiles loaded B_DEPTH - 1 K tiles ahead of their MFMAs instead of one."""
+    with the B (weight) tiles loaded B_DEPTH - 1 K tiles ahead of their MFMAs instead of one.
+    """
     kMChunks = BM // 16
     kHalves = BK // 128
     tilesPerScaleChunk = 256 // BK
@@ -4143,7 +4487,11 @@ def _gemm2_body_deep(
     n_blocks = tuple(mn_idx[1:])
     eids_ptr = global_typed_ptr(arg_eids, T.i32)
     m_row = m_block_idx * BM
-    if const_expr(SBM == BM):
+    if const_expr(e_pre is not None):
+        e = e_pre
+    elif const_expr(_FUSED_PRE.get("e") is not None and SBM == BM):
+        e = _FUSED_PRE["e"]
+    elif const_expr(SBM == BM):
         e = rocdl.readfirstlane(T.i32, _raw_ir(eids_ptr[m_block_idx]))
     else:
         e = rocdl.readfirstlane(T.i32, _raw_ir(eids_ptr[_udiv(m_row, fx.Int32(SBM))]))
@@ -4188,6 +4536,10 @@ def _gemm2_body_deep(
                 a_frags[i][k].store(a64.bitcast(fx.Int32))
 
     sc_copy_atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(0), 32)
+    bsc_copy_atom = fx.make_copy_atom(
+        fx.rocdl.BufferCopy32b(int(FUSE_S2_BS_CM) if b_cm else 0), 32
+    )
+    bsc_copy_atom_nt = fx.make_copy_atom(fx.rocdl.BufferCopy32b(2), 32)
     asc_per_mb = fx.Int32(kScaleSubBlocks) * kAS_per_chunk_dw * fx.Int32(4)
     asc_num = fx.Int64(i32_max_m_blocks) * fx.Int64(asc_per_mb)
     scale_chunk0 = m_row // fx.Int32(32)
@@ -4213,7 +4565,17 @@ def _gemm2_body_deep(
             else _udiv(kt, fx.Int32(tilesPerScaleChunk))
         )
 
-    b_catom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
+    b_catom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(int(b_cm)), 32)
+    b_catom_nt = fx.make_copy_atom(fx.rocdl.BufferCopy128b(2), 32)
+    lnt_cell = [None]
+    if const_expr(last_nt and not b_cm and SBM == BM and len(mn_idx) == 2):
+        if const_expr(_FUSED_PRE.get("nxt") is not None):
+            nxt_e = _FUSED_PRE["nxt"]
+        else:
+            nxt_e = rocdl.readfirstlane(
+                T.i32, _raw_ir(eids_ptr[m_block_idx + fx.Int32(1)])
+            )
+        lnt_cell[0] = nxt_e != e
 
     views = {}
 
@@ -4248,7 +4610,24 @@ def _gemm2_body_deep(
             src_half = 0
         elif const_expr(nv < 4):
             klane = (lane_div_16 < fx.Int32(nv)).select(lane_div_16, fx.Int32(nv - 1))
-        fx.copy(b_catom, views["bq"][j][klane, lane_mod_16, kt_rt, src_half, None], dst)
+        src = views["bq"][j][klane, lane_mod_16, kt_rt, src_half, None]
+        if const_expr(
+            lnt_cell[0] is not None and kt_c >= (0 if (int(last_nt) & 2) else 1)
+        ):
+            # the last block of an expert reads its weights for the last time:
+            # those loads go out streaming (nt), per load by a uniform branch
+            is_last = lnt_cell[0]
+
+            @flyc.jit
+            def _nt_load():
+                if is_last:
+                    fx.copy(b_catom_nt, src, dst)
+                else:
+                    fx.copy(b_catom, src, dst)
+
+            _nt_load()
+        else:
+            fx.copy(b_catom, src, dst)
 
     def issue_b_load_into(bqf, kt_c):
         for j in range_constexpr(numAccN):
@@ -4301,19 +4680,36 @@ def _gemm2_body_deep(
         for J in range_constexpr(numAccN):
             mni, in_b = J // 2, J % 2
             sb = sb_words[mni]
-            for sub in range_constexpr(max(1, live_cell[0] // 2)):
+            if const_expr(live_cell[0] == 1):
+                # one live 16-row group (BM 32 whose upper half is padding)
                 _mxv2.mma_one_j(
                     J,
                     in_b,
-                    sa[sub],
+                    sa[0],
                     sb,
                     bqf,
                     a_frags,
                     c_frags,
                     mma_atoms,
-                    i0=2 * sub,
+                    i0=0,
+                    single_rg=True,
+                    rg_off=0,
                     k_halves=kHalves,
                 )
+            else:
+                for sub in range_constexpr(max(1, live_cell[0] // 2)):
+                    _mxv2.mma_one_j(
+                        J,
+                        in_b,
+                        sa[sub],
+                        sb,
+                        bqf,
+                        a_frags,
+                        c_frags,
+                        mma_atoms,
+                        i0=2 * sub,
+                        k_halves=kHalves,
+                    )
             if const_expr(interleave is not None and J > 0):
                 interleave[J - 1]()
         if const_expr(interleave is not None):
@@ -4377,13 +4773,24 @@ def _gemm2_body_deep(
     def issue_scales(kt):
         c = chunk_of[kt] % n_chunks
         for mw in range_constexpr(nPairs):
-            fx.copy(
-                sc_copy_atom,
-                views["bs"][mw][
-                    lane_div_16, lane_mod_16, scale_chunk_tile(fx.Int32(kt)), None
-                ],
-                bsf_slots[c][mw],
-            )
+            bs_src = views["bs"][mw][
+                lane_div_16, lane_mod_16, scale_chunk_tile(fx.Int32(kt)), None
+            ]
+            bs_dst = bsf_slots[c][mw]
+            if const_expr(lnt_cell[0] is not None and (int(last_nt) & 4)):
+                is_last_s = lnt_cell[0]
+
+                # traced right below, in this iteration
+                @flyc.jit
+                def _nt_sload():
+                    if is_last_s:  # noqa: B023
+                        fx.copy(bsc_copy_atom_nt, bs_src, bs_dst)  # noqa: B023
+                    else:
+                        fx.copy(bsc_copy_atom, bs_src, bs_dst)  # noqa: B023
+
+                _nt_sload()
+            else:
+                fx.copy(bsc_copy_atom, bs_src, bs_dst)
         for sub in range_constexpr(kScaleSubBlocks):
             fx.copy(
                 sc_copy_atom,
@@ -4489,6 +4896,18 @@ def _gemm2_body_deep(
                 _half_tiles()
 
         _live_branch()
+
+
+def _fused_apad_unit(mn_idx, BM, load_pad_ids, pad_rows, issue_all_a_loads, run_unit):
+    """A one-launch stage-2 tile whose padding rows load nothing (trace-time helper)."""
+    m_row0 = mn_idx[0] * fx.Int32(BM)
+    loaded = load_pad_ids(m_row0)
+    rocdl.sched_barrier(0)
+    run_unit(
+        fx.Int32(0),
+        mn_idx=mn_idx,
+        issue_a=lambda: issue_all_a_loads(m_row0, rows=pad_rows(loaded)),
+    )
 
 
 def _norm_sbm(SBM, BM):
@@ -4615,6 +5034,10 @@ def compile_gemm2_a4w4_port(
     g2_ntiles=None,
     g2_apad=None,
     g2_hskip=None,
+    g2_b_cm=0,
+    g2_lastnt=None,
+    g2_early_eid=None,
+    g2_llvm=0,
 ):
     """Compile gemm2 a4w4 down-proj; epilog 'atomic' (weighted atomic-fadd) or 'reduce' (store into out[token_id*topk+slot]). INTER_MAX must equal the runtime inter_dim (unrolled K-loop); SBM None -> SBM==BM byte-identical.
     K_VALID < INTER_MAX: K columns from K_VALID on are zero padding the kernel neither reads nor needs finite.
@@ -4753,9 +5176,9 @@ def compile_gemm2_a4w4_port(
     a_preload = min(aStages, K_TILES_RT_MAX) if g2_apre else kStages
     # N_OUT = model_dim/hidden is runtime; HIDDEN_MAX is a compile/cache bucket
     # so different runtime hidden sizes can reuse one compiled launcher.
-    assert HIDDEN_MAX % BN == 0, (
-        f"HIDDEN_MAX must be a multiple of {BN}, got {HIDDEN_MAX}"
-    )
+    assert (
+        HIDDEN_MAX % BN == 0
+    ), f"HIDDEN_MAX must be a multiple of {BN}, got {HIDDEN_MAX}"
     if _output_n_range is None:
         output_n_base = 0
         output_width = None
@@ -4841,17 +5264,31 @@ def compile_gemm2_a4w4_port(
         tag = f"{tag}_fe{g2_fast_epi}"
     if g2_wpe is not None:
         tag = f"{tag}_wpe{g2_wpe}"
+    if g2_llvm:
+        tag = f"{tag}_ll{int(g2_llvm)}"
     if g2_astages is not None:
         tag = f"{tag}_ares"
     if g2_bdepth is not None:
         tag = f"{tag}_bd{g2_bdepth}"
+    if g2_b_cm:
+        tag = f"{tag}_bcm{g2_b_cm}" + (f"s{FUSE_S2_BS_CM}" if FUSE_S2_BS_CM else "")
+    if g2_lastnt:
+        tag = f"{tag}_lnt" + ("" if int(g2_lastnt) == 1 else f"{int(g2_lastnt)}")
     if g2_ntiles is not None and int(g2_ntiles) > 1:
         tag = f"{tag}_nt{g2_ntiles}"
     if g2_apad:
         tag = f"{tag}_apad"
-    hskip = bool(g2_hskip) and BM == 64 and SBM == BM
+    if _composition is not None and FUSE_S2_APAD and g2_bdepth is not None:
+        tag = f"{tag}_fapad"
+        if FUSE_S2_HSKIP and BM == 32 and SBM == BM:
+            tag = f"{tag}_fhsk"
+    hskip = (
+        bool(g2_hskip) and (BM == 64 or (BM == 32 and int(g2_hskip) == 2)) and SBM == BM
+    )
     if hskip:
         tag = f"{tag}_hsk"
+        if g2_early_eid:
+            tag = f"{tag}_eeid"
     name = f"gemm2_a4w4_port_{tag}{valid_tokens_tag}" + (
         "_idpf" if g2_prefetch_ids else ""
     )
@@ -4972,12 +5409,12 @@ def compile_gemm2_a4w4_port(
             valid_tokens = global_typed_ptr(arg_cumsum, T.i32)[1]
             write_limit = (valid_tokens < i32_M).select(valid_tokens, i32_M)
 
-        def run_unit(unit_bx, mn_idx=None, issue_a=None, m_live=None):
+        def run_unit(unit_bx, mn_idx=None, issue_a=None, m_live=None, e_pre=None):
             _g2_set_mode(g2_fast_epi)
-            _run_unit_body(unit_bx, mn_idx, issue_a, m_live)
+            _run_unit_body(unit_bx, mn_idx, issue_a, m_live, e_pre)
             _g2_set_mode(None)
 
-        def _run_unit_body(unit_bx, mn_idx, issue_a=None, m_live=None):
+        def _run_unit_body(unit_bx, mn_idx, issue_a=None, m_live=None, e_pre=None):
             if const_expr(g2_bdepth is not None):
                 assert mn_idx is not None and g2_apre and aStages >= K_TILES_RT_MAX
                 assert is_f8 and b_dtype == "fp4" and use_reduce and g2_bf16_lds
@@ -5009,6 +5446,8 @@ def compile_gemm2_a4w4_port(
                     reduce_store_cache_modifier=_reduce_store_cache_modifier,
                     write_limit=write_limit,
                     B_DEPTH=g2_bdepth,
+                    b_cm=int(g2_b_cm),
+                    last_nt=int(g2_lastnt or 0),
                     c_lds_off=g2_c_off,
                     issue_a=issue_a,
                     m_live=m_live,
@@ -5016,6 +5455,7 @@ def compile_gemm2_a4w4_port(
                     g2_defer_weight=g2_defer_weight,
                     g2_out_pitch_align=g2_out_pitch_align,
                     g2_scale_blk=g2_scale_blk,
+                    e_pre=e_pre,
                 )
                 return
             gemm2_body_v2(
@@ -5073,7 +5513,30 @@ def compile_gemm2_a4w4_port(
                 write_limit=write_limit,
             )
 
-        if const_expr(mn_idx is not None):
+        if const_expr(
+            mn_idx is not None and FUSE_S2_APAD and g2_bdepth is not None and G2_NT == 1
+        ):
+            # one-launch tile: padding rows load nothing, the A loads go out after the
+            # first weight loads, inside the tile body
+            if const_expr(FUSE_S2_HSKIP and BM == 32 and SBM == BM):
+                # the upper 16 rows are all padding when the first of them is: their
+                # MFMAs, A reads and epilogue are skipped
+                f_row0 = mn_idx[0] * fx.Int32(BM)
+                f_loaded = load_pad_ids(f_row0)
+                f_mid = global_typed_ptr(arg_stids, T.i32)[f_row0 + fx.Int32(BM // 2)]
+                f_upper = (f_mid & fx.Int32(0x00FFFFFF)) < i32_M
+                rocdl.sched_barrier(0)
+                run_unit(
+                    fx.Int32(0),
+                    mn_idx=mn_idx,
+                    issue_a=lambda: issue_all_a_loads(f_row0, rows=pad_rows(f_loaded)),
+                    m_live=(f_upper, BM // 32),
+                )
+            else:
+                _fused_apad_unit(
+                    mn_idx, BM, load_pad_ids, pad_rows, issue_all_a_loads, run_unit
+                )
+        elif const_expr(mn_idx is not None):
             issue_all_a_loads(mn_idx[0] * fx.Int32(BM))
             rocdl.sched_barrier(0)
             run_unit(fx.Int32(0), mn_idx=mn_idx)
@@ -5096,9 +5559,19 @@ def compile_gemm2_a4w4_port(
             # XCD-contiguous remap: workgroup bx runs on XCD bx % 8, so give each XCD one
             # contiguous run of (m, n) tiles, n fastest: an m-block's A rows and an
             # expert's down weights stay in that XCD's L2.
-            cumsum0 = global_typed_ptr(arg_cumsum, T.i32)[0]
-            total_m_blocks = _udiv(cumsum0, BM)
-            bound = total_m_blocks * fx.Int32(num_n_blocks)
+            early_path = bool(
+                g2_early_eid
+                and hskip
+                and g2_apad
+                and g2_bdepth is not None
+                and G2_NT == 1
+                and g2_spart != -1
+                and not SBM > BM
+            )
+            if const_expr(not early_path):
+                cumsum0 = global_typed_ptr(arg_cumsum, T.i32)[0]
+                total_m_blocks = _udiv(cumsum0, BM)
+                bound = total_m_blocks * fx.Int32(num_n_blocks)
 
             if const_expr(g2_spart == -1):
                 if fx.Int32(bx_i32) < bound:
@@ -5142,9 +5615,48 @@ def compile_gemm2_a4w4_port(
                 xq = _udiv(loc, n_units)
                 ynb = loc - xq * fx.Int32(n_units)
                 ymb = xq * fx.Int32(8) + xcd
-                if ymb < total_m_blocks:
+                e_early = None
+                live_ok = None
+                if const_expr(early_path):
+                    # the expert id and the half-skip row load together with the block
+                    # count (clamped into the arrays), not after its test
+                    ymb_c = (ymb < i32_max_m_blocks).select(
+                        ymb, i32_max_m_blocks - fx.Int32(1)
+                    )
+                    rocdl.sched_barrier(0)
+                    e_early = rocdl.readfirstlane(
+                        T.i32, _raw_ir(global_typed_ptr(arg_eids, T.i32)[ymb_c])
+                    )
+                    mid_early = global_typed_ptr(arg_stids, T.i32)[
+                        ymb_c * fx.Int32(BM) + fx.Int32(BM // 2)
+                    ]
+                    cumsum0 = global_typed_ptr(arg_cumsum, T.i32)[0]
+                    total_m_blocks = _udiv(cumsum0, BM)
+                    rocdl.sched_barrier(0)
+                    upper_early = (mid_early & fx.Int32(0x00FFFFFF)) < i32_M
+                    # e >= 0 holds for every valid block: the test keeps both loads
+                    # ahead of the branch, so their latencies overlap the block count's
+                    live_ok = (ymb < total_m_blocks) & (
+                        (fx.Int32(e_early) >= fx.Int32(0)) | upper_early
+                    )
+                else:
+                    live_ok = ymb < total_m_blocks
+                if live_ok:
                     yunit = ymb * fx.Int32(num_n_blocks) + ynb
-                    if const_expr(g2_apad and g2_bdepth is not None and G2_NT == 1):
+                    if const_expr(e_early is not None):
+                        pad_loaded = load_pad_ids(ymb * fx.Int32(BM))
+                        upper_live = upper_early
+                        rocdl.sched_barrier(0)
+                        run_unit(
+                            yunit,
+                            mn_idx=(ymb, ynb),
+                            issue_a=lambda: issue_all_a_loads(
+                                ymb * fx.Int32(BM), rows=pad_rows(pad_loaded)
+                            ),
+                            m_live=(upper_live, BM // 32),
+                            e_pre=e_early,
+                        )
+                    elif const_expr(g2_apad and g2_bdepth is not None and G2_NT == 1):
                         # the ids load now; the A loads go out after the first
                         # weight loads, inside the tile body
                         pad_loaded = load_pad_ids(ymb * fx.Int32(BM))
@@ -5417,6 +5929,14 @@ def compile_gemm2_a4w4_port(
                     )
         launcher.launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
 
+    if g2_llvm and (int(g2_llvm) & 1):
+        launch_gemm2.compile_hints.setdefault("llvm_options", {})[
+            "greedy-reverse-local-assignment"
+        ] = True
+    if g2_llvm and (int(g2_llvm) & 2):
+        launch_gemm2.compile_hints.setdefault("llvm_options", {})[
+            "amdgpu-kernarg-preload-count"
+        ] = 16
     return launch_gemm2
 
 
@@ -5459,6 +5979,7 @@ def _moe_reduction_body(
     NTHREADS: fx.Constexpr[int],
     streaming_loads: fx.Constexpr[bool],
     nt_store: fx.Constexpr[bool],
+    sc_buf: fx.Constexpr[bool],
 ):
     # One tiled-copy reduce for every dtype. Dense (f16/bf16/f32) loads V elems
     # and extends to f32; fp8 route-out loads 8 fp8 bytes + their e8m0 microscale
@@ -5596,9 +6117,29 @@ def _moe_reduction_body(
                 fx.Int32(tile) * fx.Int32(TILE) + fx.Int32(tid) * fx.Int32(V)
             ) // fx.Int32(scale_blk)
             scales = []
-            for k in range_constexpr(topk):
-                e8m0 = fx.Uint32(fx.Uint8(sc_ptr[sc_col + fx.Int32(k * row_stride)]))
-                scales.append((e8m0 << 23).bitcast(fx.Float32))
+            if const_expr(sc_buf):
+                # byte buffer loads on the row's resource: one voffset, the route in
+                # soffset, no 64-bit address math
+                sc_rsrc = buffer_ops.create_buffer_resource_from_addr(
+                    xbase.ir_value(), num_records_bytes=x_row_bytes
+                )
+                sc_off = sc_col + fx.Int32(model_dim // pack)
+                for k in range_constexpr(topk):
+                    raw = buffer_ops.buffer_load(
+                        sc_rsrc,
+                        sc_off,
+                        vec_width=1,
+                        dtype=fx.Int8,
+                        soffset_bytes=fx.Int32(k * row_stride),
+                    )
+                    e8m0 = fx.Uint32(fx.Uint8(fx.Int8(raw)))
+                    scales.append((e8m0 << 23).bitcast(fx.Float32))
+            else:
+                for k in range_constexpr(topk):
+                    e8m0 = fx.Uint32(
+                        fx.Uint8(sc_ptr[sc_col + fx.Int32(k * row_stride)])
+                    )
+                    scales.append((e8m0 << 23).bitcast(fx.Float32))
 
         acc = fx.full(V, 0.0, fx.Float32)
         for k in range_constexpr(topk):
@@ -5662,6 +6203,8 @@ def compile_moe_reduction(
     streaming_loads: bool = False,
     block_threads: int = 0,
     nt_store: bool = False,
+    karg_preload: int = 0,
+    sc_buf: bool = False,
 ):
     """Compile the topk-reduce launcher for one Constexpr set (cached per shape).
 
@@ -5706,6 +6249,10 @@ def compile_moe_reduction(
         kernel_name += "_nt"
     if nt_store:
         kernel_name += "_nts"
+    if karg_preload:
+        kernel_name += f"_kp{int(karg_preload)}"
+    if sc_buf:
+        kernel_name += "_sb"
 
     @flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
     def reduction_kernel(
@@ -5736,6 +6283,7 @@ def compile_moe_reduction(
             block,
             streaming_loads,
             nt_store,
+            sc_buf,
         )
 
     @flyc.jit
@@ -5759,6 +6307,10 @@ def compile_moe_reduction(
             grid=(fx.Int64(i32_m_tokens), gy, 1), block=(block, 1, 1), stream=stream
         )
 
+    if karg_preload:
+        launch.compile_hints.setdefault("llvm_options", {})[
+            "amdgpu-kernarg-preload-count"
+        ] = int(karg_preload)
     return launch
 
 
@@ -5781,13 +6333,60 @@ FUSE_S2_DEEP_BY_CASE = {}
 FUSE_S2_BN = 512
 FUSE_S2_BN_VALUES = [256, 512, 9]
 FUSE_S2_BN_BY_CASE = {}
+# One-launch kernel: cache bits of the stage-2 weight loads (2: nt)
+FUSE_S2_B_CM = 2
+FUSE_S2_B_CM_VALUES = [0, 2]
+FUSE_S2_B_CM_BY_CASE = {}
+# One-launch kernel: order of the stage-2 tiles (1: blocks in the order in which stage 1
+# finishes them, position p of each XCD's range before p + 1)
+FUSE_S2_ORDER = 3
+FUSE_S2_ORDER_VALUES = [0, 1, 2, 3]
+FUSE_S2_ORDER_BY_CASE = {}
+# One-launch kernel: stage-2 A rows of padding load nothing (as g2_apad of stage 2)
+FUSE_S2_APAD = 1
+FUSE_S2_APAD_VALUES = [0, 1]
+# One-launch kernel with FUSE_S2_APAD: stage-2 tiles skip their upper 16 rows when these
+# are all padding
+FUSE_S2_HSKIP = 0
+FUSE_S2_HSKIP_VALUES = [0, 1]
+# One-launch kernel: kernel arguments preloaded into SGPRs (the head's come first)
+FUSE_KARG_PRELOAD = 8
+FUSE_KARG_PRELOAD_VALUES = [0, 8]
+# One-launch kernel: a stage-2 tile loads its expert ids with the first read of its
+# counter, and its body takes them (no expert-id load after the poll's barrier)
+FUSE_S2_EPRE = 1
+FUSE_S2_EPRE_VALUES = [0, 1]
+# One-launch kernel with FUSE_S2_B_CM: nt only on the last block of an expert
+# (bits as S2_LAST_NT: 1 K tiles past the first, 2 also K tile 0, 4 the weight scales)
+FUSE_S2_LNT = 7
+FUSE_S2_LNT_VALUES = [0, 3, 7]
+# One-launch kernel: the nt bit of FUSE_S2_B_CM only on the blocks of experts with one block
+FUSE_S2_NT_SINGLE_ONLY = 0
+# One-launch kernel with FUSE_S2_B_CM: cache bits of the stage-2 weight-scale loads
+FUSE_S2_BS_CM = 2
+FUSE_S2_BS_CM_VALUES = [0, 2]
+FUSE_S2_NT_SINGLE_ONLY_VALUES = [0, 1]
+# One-launch kernel: cache bits of the stage-1 weight-scale loads (2: nt)
+FUSE_S1_BS_NT = 0
+FUSE_S1_BS_NT_VALUES = [0, 2]
+FUSE_S1_BS_NT_BY_CASE = {}
+# One-launch kernel: stage-1 nt weight loads (served b_nt) only on the last block of an
+# expert, by a block-uniform branch between two bodies
+FUSE_S1_LNT = 1
+FUSE_S1_LNT_VALUES = [0, 1, 2]
+FUSE_S1_LNT_BY_CASE = {}
+# Two-launch stage 1 (without the half-skip body): nt weight loads only on the last
+# block of an expert
+S1_LNT_2L = 1
+S1_LNT_2L_VALUES = [0, 1]
+S1_LNT_2L_BY_CASE = {}
 # Stage-1 build choices. 9 keeps what the served configuration has for the row count:
 # waves per SIMD 2 up to 512 rows and 3 above; XCD swizzle 1, 4, 1 and the cache bits
 # of the weight loads 2, 0, 0 at 384, 768 and 1,536 rows.
-S1_WAVES_PER_EU = 9
+S1_WAVES_PER_EU = 2
 S1_WAVES_PER_EU_VALUES = [2, 3, 4, 9]
 S1_WAVES_PER_EU_BY_CASE = {}
-S1_XCD_SWIZZLE = 9
+S1_XCD_SWIZZLE = 1
 S1_XCD_SWIZZLE_VALUES = [0, 1, 4, 9]
 S1_XCD_SWIZZLE_BY_CASE = {}
 S1_B_NT = 9
@@ -5824,12 +6423,21 @@ S2_A_PAD_OOB = 1
 S2_A_PAD_OOB_VALUES = [0, 1]
 S2_A_PAD_OOB_BY_CASE = {}
 # 1: a stage-2 tile of 64 rows whose upper half is padding skips its A reads and MFMAs
+# 2: also tiles of 32 rows (their upper 16-row group)
 S2_HALF_SKIP = 1
-S2_HALF_SKIP_VALUES = [0, 1]
+S2_HALF_SKIP_VALUES = [0, 1, 2]
 S2_HALF_SKIP_BY_CASE = {}
+# Stage-2 LLVM options: 1 greedy-reverse-local-assignment (as aiter serves a8w4), 2 kernarg preload, 3 both
+S2_LLVM = 0
+S2_LLVM_VALUES = [0, 1, 2, 3]
+S2_LLVM_BY_CASE = {"768xhot": 2, "1536xhot": 2}
+# Stage 1 (two-launch path): kernel arguments preloaded into SGPRs (count, 0 off)
+S1_KARG_PRELOAD = 0
+S1_KARG_PRELOAD_VALUES = [0, 16]
+S1_KARG_PRELOAD_BY_CASE = {"768xhot": 16, "1536xhot": 16}
 # Stage-2 tile width along the outputs and along K; 9 keeps the served one.
 S2_BN = 9
-S2_BN_VALUES = [256, 512, 9]
+S2_BN_VALUES = [128, 256, 512, 9]
 S2_BN_BY_CASE = {}
 S2_BK = 9
 S2_BK_VALUES = [128, 9]
@@ -5851,6 +6459,25 @@ S2_B_NT_BY_CASE = {}
 S2_FAST_EPI = 0
 S2_FAST_EPI_VALUES = [0]
 S2_FAST_EPI_BY_CASE = {}
+# Stage-2 weight loads nt on the last block of an expert only (A-resident body, 32-row tiles)
+S2_LAST_NT = 0
+S2_LAST_NT_VALUES = [0, 1, 3, 5, 7]
+S2_LAST_NT_BY_CASE = {"768xhot": 7, "1536xhot": 7}
+# Stage-2 64-row tiles with the half skip: load the expert id and the half-skip row with
+# the block count, not after its test (1), or after it (0)
+S2_EARLY_EID = 1
+S2_EARLY_EID_VALUES = [0, 1]
+S2_EARLY_EID_BY_CASE = {}
+# Stage-1 tile order above 1,024 rows: runs of this many blocks per XCD dealt round-robin,
+# without the wait for the valid block count (0: the served XCD remap)
+S1_XCD_CHUNK = 1
+S1_XCD_CHUNK_VALUES = [0, 1, 4, 16]
+S1_XCD_CHUNK_BY_CASE = {"1536xhot": 4}
+# The same at 513 to 1,024 rows (two-launch path, no half skip): 0 keeps the served remap
+# that waits for the valid block count
+S1_XCD_CHUNK_LOW = 0
+S1_XCD_CHUNK_LOW_VALUES = [0, 1, 2, 4]
+S1_XCD_CHUNK_LOW_BY_CASE = {}
 # Stage-2 waves per SIMD that the register allocation must allow; 9 sets none.
 S2_WAVES_PER_EU = 9
 S2_WAVES_PER_EU_VALUES = [2, 3, 4, 5, 9]
@@ -5902,6 +6529,14 @@ RED_NT_BY_CASE = {}
 RED_NT_STORE = 0
 RED_NT_STORE_VALUES = [0, 1]
 RED_NT_STORE_BY_CASE = {}
+# Reduction kernel arguments preloaded into SGPRs (dwords, 0 off)
+RED_KARG = 11
+RED_KARG_VALUES = [0, 11]
+RED_KARG_BY_CASE = {}
+# Reduction scale bytes as buffer loads with the route in soffset (1) or global loads (0)
+RED_SC_BUF = 1
+RED_SC_BUF_VALUES = [0, 1]
+RED_SC_BUF_BY_CASE = {}
 
 # With bf16 route rows (the stage-2 build has out_dtype="bf16"), the five choices above
 # that are off or at aiter's value because their code handles bf16 rows only.
@@ -5933,10 +6568,29 @@ def _reduction(kwargs_items):
     return compile_moe_reduction(**dict(kwargs_items))
 
 
-def moe(plan):
+_FAST = {}
+
+
+def _args_fused(plan):
+    return (*plan.s1_args[:-1], *plan.s2_args[:-1], plan.workspace, plan.s2_args[-1])
+
+
+def _args_s1(plan):
+    return plan.s1_args
+
+
+def _args_s2(plan):
+    return plan.s2_args
+
+
+def _args_red(plan):
+    return plan.reduce_args
+
+
+def _moe_full(plan):
     """Run the expert kernels of one call: stage 1, stage 2 and the reduction.
 
-    plan.case           the name of the case
+    plan.case          the name of the case
     plan.rows           rows of the call
     plan.s1_kwargs      the build arguments of stage 1 as served for this row count
     plan.s1_args        the launch arguments of stage 1 (the stream is last)
@@ -5948,6 +6602,7 @@ def moe(plan):
     plan.workspace      pointer to WS_INTS int32 zeros for the one-launch kernel, which
                         must be all zero again when the call ends
     """
+    rec = []
     bf16_rows = plan.s2_config["out_dtype"] == "bf16"
     kwargs = dict(plan.s1_kwargs)
     for name, value, by_case in (
@@ -5970,6 +6625,13 @@ def moe(plan):
         kwargs["a_pad_oob"] = 1
     if _choice(S1_HALF_SKIP, S1_HALF_SKIP_BY_CASE, plan.case) and plan.rows > 1024:
         kwargs["half_dead_skip"] = 1
+        xch = _choice(S1_XCD_CHUNK, S1_XCD_CHUNK_BY_CASE, plan.case)
+        if xch:
+            kwargs["xcd_chunk"] = xch
+    elif plan.rows > _choice(FUSE_MAX_ROWS, {}, plan.case):
+        xch = _choice(S1_XCD_CHUNK_LOW, S1_XCD_CHUNK_LOW_BY_CASE, plan.case)
+        if xch:
+            kwargs["xcd_chunk"] = xch
     if _choice(S1_B0_LATE, S1_B0_LATE_BY_CASE, plan.case) and plan.rows > _choice(
         FUSE_MAX_ROWS, {}, plan.case
     ):
@@ -5978,6 +6640,23 @@ def moe(plan):
         FUSE_MAX_ROWS, {}, plan.case
     ):
         kwargs["s1_a_ring3"] = 1
+    fuse_bs_nt = _choice(FUSE_S1_BS_NT, FUSE_S1_BS_NT_BY_CASE, plan.case)
+    if fuse_bs_nt and plan.rows <= _choice(FUSE_MAX_ROWS, {}, plan.case):
+        kwargs["bs_nt"] = fuse_bs_nt
+    if (
+        _choice(FUSE_S1_LNT, FUSE_S1_LNT_BY_CASE, plan.case)
+        and kwargs.get("b_nt")
+        and plan.rows <= _choice(FUSE_MAX_ROWS, {}, plan.case)
+    ):
+        kwargs["b_lnt"] = _choice(FUSE_S1_LNT, FUSE_S1_LNT_BY_CASE, plan.case)
+    if _choice(S1_LNT_2L, S1_LNT_2L_BY_CASE, plan.case) and plan.rows > _choice(
+        FUSE_MAX_ROWS, {}, plan.case
+    ):
+        kwargs["b_nt"] = 2
+        kwargs["b_lnt"] = 1
+    s1_karg = _choice(S1_KARG_PRELOAD, S1_KARG_PRELOAD_BY_CASE, plan.case)
+    if s1_karg and plan.rows > _choice(FUSE_MAX_ROWS, {}, plan.case):
+        kwargs["karg_preload"] = s1_karg
     exe1 = _stage1(tuple(sorted(kwargs.items())))
     if plan.rows <= _choice(FUSE_MAX_ROWS, {}, plan.case):
         fuse_epi = _choice(FUSE_S2_EPI, FUSE_S2_EPI_BY_CASE, plan.case)
@@ -6002,6 +6681,12 @@ def moe(plan):
             fe_cm,
             fe_mode,
             _choice(FUSE_S2_DEEP, FUSE_S2_DEEP_BY_CASE, plan.case) or None,
+            _choice(FUSE_S2_B_CM, FUSE_S2_B_CM_BY_CASE, plan.case),
+            (
+                _choice(FUSE_S2_ORDER, FUSE_S2_ORDER_BY_CASE, plan.case)
+                if kwargs.get("xcd_swizzle") == 1
+                else 0
+            ),
         )
         _dispatch(
             fused,
@@ -6010,8 +6695,10 @@ def moe(plan):
             plan.workspace,
             plan.s2_args[-1],
         )
+        rec.append((fused, _args_fused))
     else:
         _dispatch(exe1, *plan.s1_args)
+        rec.append((exe1, _args_s1))
         config = dict(plan.s2_config)
         spart = _choice(S2_SPART, S2_SPART_BY_CASE, plan.case)
         if spart != 9:
@@ -6041,6 +6728,9 @@ def moe(plan):
                 4: "latew",
                 5: "perm",
             }[fast_epi]
+        s2_llvm = _choice(S2_LLVM, S2_LLVM_BY_CASE, plan.case)
+        if s2_llvm:
+            config["g2_llvm"] = s2_llvm
         wpe = _choice(S2_WAVES_PER_EU, S2_WAVES_PER_EU_BY_CASE, plan.case)
         if wpe != 9:
             config["g2_wpe"] = wpe
@@ -6062,7 +6752,15 @@ def moe(plan):
                 ):
                     config["g2_apad"] = 1
                     if _choice(S2_HALF_SKIP, S2_HALF_SKIP_BY_CASE, plan.case):
-                        config["g2_hskip"] = 1
+                        config["g2_hskip"] = _choice(
+                            S2_HALF_SKIP, S2_HALF_SKIP_BY_CASE, plan.case
+                        )
+                        if _choice(S2_EARLY_EID, S2_EARLY_EID_BY_CASE, plan.case):
+                            config["g2_early_eid"] = 1
+                if _choice(S2_LAST_NT, S2_LAST_NT_BY_CASE, plan.case):
+                    config["g2_lastnt"] = _choice(
+                        S2_LAST_NT, S2_LAST_NT_BY_CASE, plan.case
+                    )
         s2_args = plan.s2_args
         s2_bm = _choice(S2_BM, S2_BM_BY_CASE, plan.case)
         if s2_bm != 9 and s2_bm < config["BM"] and spart == -2:
@@ -6072,7 +6770,12 @@ def moe(plan):
             s2_args = list(s2_args)
             s2_args[10] = s2_args[10] * mp
             s2_args[11] = s2_args[11] * mp
-        _dispatch(_stage2(tuple(sorted(config.items()))), *s2_args)
+        exe2 = _stage2(tuple(sorted(config.items())))
+        _dispatch(exe2, *s2_args)
+        if s2_args is plan.s2_args:
+            rec.append((exe2, _args_s2))
+        else:
+            rec.append(None)  # rescaled launch arguments: no fast path
     rkw = dict(plan.reduce_kwargs)
     red_block = _choice(RED_BLOCK, RED_BLOCK_BY_CASE, plan.case)
     if red_block:
@@ -6085,7 +6788,50 @@ def moe(plan):
         else _choice(RED_NT_STORE, RED_NT_STORE_BY_CASE, plan.case)
     ):
         rkw["nt_store"] = True
-    _dispatch(_reduction(tuple(sorted(rkw.items()))), *plan.reduce_args)
+    red_karg = _choice(RED_KARG, RED_KARG_BY_CASE, plan.case)
+    if red_karg:
+        rkw["karg_preload"] = red_karg
+    if (
+        _choice(RED_SC_BUF, RED_SC_BUF_BY_CASE, plan.case)
+        and rkw.get("dtype_str") == "fp8"
+    ):
+        rkw["sc_buf"] = True
+    exer = _reduction(tuple(sorted(rkw.items())))
+    _dispatch(exer, *plan.reduce_args)
+    rec.append((exer, _args_red))
+    if None not in rec:
+        _FAST[(plan.case, plan.rows)] = (
+            plan.s1_kwargs,
+            plan.s2_config,
+            plan.reduce_kwargs,
+            tuple(rec),
+        )
+
+
+def moe(plan):
+    """Run the expert kernels of one call: stage 1, stage 2 and the reduction.
+
+    Fields of plan: case, rows, s1_kwargs, s1_args, s2_config, s2_args,
+    reduce_kwargs, reduce_args, workspace (see _moe_full).
+
+    Fast host path: a call whose case, rows and build arguments match an earlier
+    call launches the compiled objects of that call directly (same kernels, same
+    launch arguments as _moe_full derives them)."""
+    ent = _FAST.get((plan.case, plan.rows))
+    if (
+        ent is not None
+        and ent[0] == plan.s1_kwargs
+        and ent[1] == plan.s2_config
+        and ent[2] == plan.reduce_kwargs
+    ):
+        for exe, argfn in ent[3]:
+            cf = getattr(exe, "_cf", None)
+            if cf is None or getattr(exe, "_aiter_aot", None):
+                _dispatch(exe, *argfn(plan))
+            else:
+                cf(*argfn(plan))
+        return
+    _moe_full(plan)
 
 
 # ---------------------------------------------------------------------------
@@ -6333,7 +7079,8 @@ def _first_call(plan):
 
 def _mk_hook(exe, args):
     """moe_kernels._run_compiled: hold a matching stage-1 launch; on the reduction launch of
-    a call whose stage 1 and stage 2 are held, launch the call with the kernels of this file."""
+    a call whose stage 1 and stage 2 are held, launch the call with the kernels of this file.
+    """
     held = getattr(_tls, "held", None)
     if held is None:
         bucket = _stage1_bucket(exe)
