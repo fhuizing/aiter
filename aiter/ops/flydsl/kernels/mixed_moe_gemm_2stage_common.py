@@ -5271,23 +5271,3 @@ def compile_mixed_moe_gemm2_common(
         "lds_bytes": lds_alloc_bytes,
     }
     return launch_mixed_moe_gemm2
-
-
-# AITER_MOE_FUSED_S12=1: every fusable stage-1 + stage-2 pair of a fused_moe
-# call runs as one launch (moe_fused_s12.py).
-if os.environ.get("AITER_MOE_FUSED_S12", "0") == "1":
-    from aiter.ops.flydsl.kernels import moe_fused_s12 as _moe_fused_s12
-
-    # else moe_fused_s12 is being imported first and installs itself at its end
-    if hasattr(_moe_fused_s12, "install"):
-        _moe_fused_s12.install()
-
-# AITER_MOE_DSV41_VERIFY=1: the DeepSeek-V4.1-Flash calls of 257 to 2,048 rows
-# run the kernels of moe_dsv41_verify.py. After the block above, so that every
-# other call still reaches moe_fused_s12.
-if os.environ.get("AITER_MOE_DSV41_VERIFY", "0") == "1":
-    from aiter.ops.flydsl.kernels import moe_dsv41_verify as _moe_dsv41_verify
-
-    # else moe_dsv41_verify is being imported first and installs itself at its end
-    if hasattr(_moe_dsv41_verify, "install"):
-        _moe_dsv41_verify.install()
