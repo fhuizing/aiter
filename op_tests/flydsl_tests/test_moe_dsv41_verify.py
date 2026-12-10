@@ -72,12 +72,19 @@ def _weights():
 def _routing(rows, seed, skew):
     """6 routed experts per row with a popularity skew, plus the shared expert."""
     generator = torch.Generator(device="cpu").manual_seed(7919 * seed + rows)
-    popularity = torch.randn((E - 1,), generator=generator)
-    score = torch.randn((rows, E - 1), generator=generator) + skew * popularity
+    # on the CPU whatever the default device is: another test file of the session may
+    # have set it to cuda
+    popularity = torch.randn((E - 1,), generator=generator, device="cpu")
+    score = (
+        torch.randn((rows, E - 1), generator=generator, device="cpu")
+        + skew * popularity
+    )
     weights, ids = torch.topk(torch.softmax(score, -1), TOPK - 1, dim=-1)
     weights = weights / weights.sum(-1, keepdim=True)
-    ids = torch.cat([ids, torch.full((rows, 1), E - 1, dtype=ids.dtype)], 1)
-    weights = torch.cat([weights, torch.ones((rows, 1))], 1)
+    ids = torch.cat(
+        [ids, torch.full((rows, 1), E - 1, dtype=ids.dtype, device="cpu")], 1
+    )
+    weights = torch.cat([weights, torch.ones((rows, 1), device="cpu")], 1)
     return weights.float().contiguous().cuda(), ids.to(torch.int32).contiguous().cuda()
 
 
