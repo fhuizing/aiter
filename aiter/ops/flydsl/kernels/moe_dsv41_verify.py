@@ -1,39 +1,39 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2025-2026 FlyDSL Project Contributors
-"""MoE expert kernels of DeepSeek-V4.1-Flash (TP4: MXFP8 activations x MXFP4 weights, hidden
-5120, intermediate 640 with 64 padding, 385 experts, top-7) for calls of 257 to 2,048 rows,
-the verify steps of DSpark.
+"""Kernel choices for the MoE calls of DeepSeek-V4.1-Flash verify steps of DSpark (TP4:
+MXFP8 activations x MXFP4 weights, hidden 5120, intermediate 640 with 64 padding, 385
+experts, top-7) of 257 to 2,048 rows.
 
-The kernels are those of mixed_moe_gemm_2stage_common.py (stage 1), moe_fused_s12.py (stage 1
-and stage 2 in one launch, up to 512 rows), mxmoe_dispatcher.py (stage 2) and moe_reduce.py
-(reduction), as of aiter main 07e6e264d, with the changes below. Stage 2 stores a route row
-as bf16, or as MXFP8 with AITER_FLYDSL_STAGE2_FP8=1 (5,120 FP8 values and 160 e8m0
-scales, the route weight applied by the reduction); both are taken.
+Such a call is launched with aiter's own builders: compile_mixed_moe_gemm1_common
+(stage 1), moe_fused_s12._build_v2 (stage 1 and stage 2 in one launch, up to 512 rows),
+compile_gemm2_a4w4_port (stage 2) and compile_moe_reduction (reduction), each given, on
+top of the build arguments of the served kernel, schedule arguments that the served
+builds leave at their defaults. These change the schedule, not the result: the output
+has the bits of the served kernels on every case checked
+(op_tests/flydsl_tests/test_moe_dsv41_verify.py). Stage 2 stores a route row as bf16, or
+as MXFP8 with AITER_FLYDSL_STAGE2_FP8=1; both are taken, with the same choices.
 
-- stage 2 (both paths): every K tile of the activations has its own LDS slot, so there is
-  no barrier between K steps. In the one-launch kernel its tiles are 512 columns wide.
-  Two-launch path only: each XCD runs whole sort blocks with all their output tiles; rows
-  of padding read past the end of the activations (zeros, no memory request); a 64-row
-  tile whose upper half is padding skips that half;
-- stage 2 (both paths, bf16 route rows only): an epilogue that loads one route weight and
-  one id per lane before the last K step and stores the route values 16 bytes at a time.
-  MXFP8 route rows go through the epilogue of mxmoe_gemm_v2.py unchanged;
-- stage 1 (both paths): weight loads two K tiles ahead; rows of padding read past the end
-  of the activations. Two-launch path only: a third LDS buffer for the activations, the
-  first barrier waits for the activations only, and above 1,024 rows a block whose upper
-  half is padding skips that half;
-- reduction: workgroups of 640 threads; with bf16 route rows, loads and stores with the
-  nt bit.
-- cache policy, by row-count range (part 5, the _BY_CASE values; _case names the range
-  of a call): up to 512 rows, nt loads of the stage-2 weights and weight scales in the
-  one-launch kernel and a stage-2 tile order that keeps the blocks of an expert on one
-  XCD; from 513 to 1,536 rows, nt stage-2 weight loads on the last block of an expert,
-  kernel arguments preloaded, and from 1,025 rows an XCD chunk in stage 1. Above 1,536
-  rows none of these is on: they gain nothing there.
-
-Each change is an argument of a builder that defaults to what the file it comes from does;
-part 5 chooses them. The output has the bits of the kernels this file replaces on every
-case checked (op_tests/flydsl_tests/test_moe_dsv41_verify.py).
+The choices, by row-count range (_case; the tables _STAGE1, _ONE_LAUNCH, _STAGE2 and
+_REDUCTION):
+- stage 1: weight loads two K tiles ahead; rows of padding read past the end of the
+  activations. Up to 1,536 rows, 2 waves per SIMD, XCD swizzle 1 and nt weight loads
+  on the last block of an expert only. Two-launch path (above 512 rows): the first
+  barrier waits for the activations only, a third LDS buffer for the activations; up to
+  1,536 rows, kernel arguments preloaded; above 1,024 rows, a 64-row block whose upper
+  half is padding skips that half; from 1,025 to 1,536 rows, runs of 4 blocks per XCD;
+- one launch (up to 512 rows): stage-2 tiles of 512 columns with every K tile of the
+  activations in its own LDS slot (no barrier between K steps), whose rows of padding
+  load nothing, with nt weight and weight-scale loads on the last block of an expert,
+  taken in the order in which stage 1 finishes the blocks, each loading its expert id
+  with the first poll of its counter; kernel arguments preloaded;
+- stage 2, two-launch path: each XCD runs whole sort blocks with all their output
+  tiles; every K tile of the activations in its own LDS slot; rows of padding read past
+  the end of the activations; a 64-row tile whose upper half is padding skips that half.
+  Up to 1,536 rows, nt weight and weight-scale loads on the last block of an expert and
+  kernel arguments preloaded; from 1,025 to 1,536 rows, the expert id loaded with the
+  block count; above 1,536 rows, without greedy-reverse-local-assignment;
+- reduction: workgroups of 640 threads; up to 1,536 rows, kernel arguments preloaded
+  and, with MXFP8 route rows, the scale bytes read by buffer loads.
 
 Limits: one stream per device (the one-launch kernel has one workspace per device, as
 moe_fused_s12). A matching stage-1 launch is held until the reduction launch of its call,
@@ -48,215 +48,107 @@ the one call during which the environment switch installs the module (the first 
 MoE call of the process, which imports moe_kernels.py).
 """
 
+import contextlib
 import functools
+import importlib
 import os
+import threading
+import types
 
+import torch
+
+import aiter.ops.flydsl.moe_kernels as _mk
+from aiter import logger as _logger
+from aiter.ops.flydsl.kernels import mixed_moe_gemm_2stage_common as _common
 from aiter.ops.flydsl.kernels import moe_fused_s12 as _fused_s12
-from aiter.ops.flydsl.kernels.mixed_moe_gemm_2stage_common import (
-    compile_mixed_moe_gemm1_common,
-)
+from aiter.ops.flydsl.kernels import moe_reduce as _moe_reduce
+from aiter.ops.flydsl.kernels import mxmoe_dispatcher as _mxd
 from aiter.ops.flydsl.kernels.moe_fused_s12 import G2_KEY, WS_INTS
-from aiter.ops.flydsl.kernels.moe_reduce import compile_moe_reduction
-from aiter.ops.flydsl.kernels.mxmoe_dispatcher import compile_gemm2_a4w4_port
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled as _dispatch
+from aiter.ops.flydsl.kernels.tensor_shim import ptr_arg as _ptr_arg
 from aiter.ops.flydsl.moe_common import GateMode
 
 # ---------------------------------------------------------------------------
-# Part 5: the launch section. moe(plan) makes the launches of one call.
+# Build choices
 # ---------------------------------------------------------------------------
 # A call of at most this many rows runs stage 1 and stage 2 in one launch.
-FUSE_MAX_ROWS = 512
+_FUSE_MAX_ROWS = 512
 # workgroups per CU that the LDS of the one-launch kernel allows
-FUSE_OCC = 3
-# One-launch kernel: the stage-2 tiles take the A-resident body of the two-launch stage 2
-# with this B_DEPTH, weight loads B_DEPTH - 1 K tiles ahead (0: aiter's body)
-FUSE_S2_DEEP = 2
-FUSE_S2_DEEP_BY_CASE = {}
-# One-launch kernel: columns of a stage-2 tile (9 keeps the served 256). 512 is faster
-# with the A-resident body and slower with aiter's.
-FUSE_S2_BN = 512
-FUSE_S2_BN_BY_CASE = {}
-# One-launch kernel: cache bits of the stage-2 weight loads (2: nt)
-FUSE_S2_B_CM = 2
-FUSE_S2_B_CM_BY_CASE = {}
-# One-launch kernel: order of the stage-2 tiles (1: blocks in the order in which stage 1
-# finishes them, position p of each XCD's range before p + 1)
-FUSE_S2_ORDER = 3
-FUSE_S2_ORDER_BY_CASE = {}
-# One-launch kernel: stage-2 A rows of padding load nothing (as g2_apad of stage 2)
-FUSE_S2_APAD = 1
-# One-launch kernel with FUSE_S2_APAD: stage-2 tiles skip their upper 16 rows when these
-# are all padding
-FUSE_S2_HSKIP = 0
-# One-launch kernel: kernel arguments preloaded into SGPRs (the head's come first)
-FUSE_KARG_PRELOAD = 8
-# One-launch kernel: a stage-2 tile loads its expert ids with the first read of its
-# counter, and its body takes them (no expert-id load after the poll's barrier)
-FUSE_S2_EPRE = 1
-# One-launch kernel with FUSE_S2_B_CM: nt only on the last block of an expert
-# (bits as S2_LAST_NT: 1 K tiles past the first, 2 also K tile 0, 4 the weight scales)
-FUSE_S2_LNT = 7
-# One-launch kernel: the nt bit of FUSE_S2_B_CM only on the blocks of experts with one block
-FUSE_S2_NT_SINGLE_ONLY = 0
-# One-launch kernel with FUSE_S2_B_CM: cache bits of the stage-2 weight-scale loads
-FUSE_S2_BS_CM = 2
-# One-launch kernel: cache bits of the stage-1 weight-scale loads (2: nt)
-FUSE_S1_BS_NT = 0
-FUSE_S1_BS_NT_BY_CASE = {}
-# One-launch kernel: stage-1 nt weight loads (served b_nt) only on the last block of an
-# expert, by a block-uniform branch between two bodies
-FUSE_S1_LNT = 1
-FUSE_S1_LNT_BY_CASE = {}
-# Two-launch stage 1 (without the half-skip body): nt weight loads only on the last
-# block of an expert
-S1_LNT_2L = 1
-S1_LNT_2L_BY_CASE = {"gt1536": 0}
-# Stage-1 build choices. 9 keeps what the served configuration has for the row count:
-# waves per SIMD 2 up to 512 rows and 3 above; XCD swizzle 1, 4, 1 and the cache bits
-# of the weight loads 2, 0, 0 at 384, 768 and 1,536 rows.
-S1_WAVES_PER_EU = 2
-S1_WAVES_PER_EU_BY_CASE = {"gt1536": 9}
-S1_XCD_SWIZZLE = 1
-S1_XCD_SWIZZLE_BY_CASE = {"gt1536": 9}
-S1_B_NT = 9
-S1_B_NT_BY_CASE = {}
-# Stage-2 tile order: 9 keeps the served spatial partitioner, -1 gives each XCD a
-# contiguous run of (m, n) tiles.
-S2_SPART = -2
-S2_SPART_BY_CASE = {}
-# Stage-2 tile height (rows) when it is below the sort block: tiles of a sort block that
-# hold only padding exit; 9 keeps the served one.
-S2_BM = 9
-S2_BM_BY_CASE = {}
-# 1: stage 2 keeps every K tile of A in its own LDS slot (all A loads before the K loop,
-# no barrier between K steps), 0: three slots as served
-S2_A_RESIDENT = 1
-S2_A_RESIDENT_BY_CASE = {}
-# Stage-2 weight tiles in flight per wave with S2_A_RESIDENT (this file's tile body);
-# 9 keeps aiter's body (2)
-S2_B_DEPTH = 2
-S2_B_DEPTH_BY_CASE = {}
-# Stage-2 output tiles per workgroup with S2_B_DEPTH (same m block, next n blocks; the
-# next tile's first weight loads go out before this tile's route stores); 1 as served
-S2_N_TILES = 1
-S2_N_TILES_BY_CASE = {}
-# 1: stage-2 A rows of padding read past the end of A (zeros, no memory request), their
-# ids loaded first and the A loads issued after the first weight loads; 0 as served
-S2_A_PAD_OOB = 1
-S2_A_PAD_OOB_BY_CASE = {}
-# 1: a stage-2 tile of 64 rows whose upper half is padding skips its A reads and MFMAs
-# 2: also tiles of 32 rows (their upper 16-row group)
-S2_HALF_SKIP = 1
-S2_HALF_SKIP_BY_CASE = {}
-# Stage-2 LLVM options: 1 greedy-reverse-local-assignment (as aiter serves a8w4), 2 kernarg preload, 3 both
-S2_LLVM = 0
-S2_LLVM_BY_CASE = {"le1024": 2, "le1536": 2}
-# Stage 2: the LLVM option greedy-reverse-local-assignment, which aiter sets for a8w4 (9: as aiter, 0: off)
-S2_GREEDY = 9
-S2_GREEDY_BY_CASE = {"gt1536": 0}
-# Stage 1 (two-launch path): kernel arguments preloaded into SGPRs (count, 0 off)
-S1_KARG_PRELOAD = 0
-S1_KARG_PRELOAD_BY_CASE = {"le1024": 16, "le1536": 16}
-# Stage-2 tile width along the outputs and along K; 9 keeps the served one.
-S2_BN = 9
-S2_BN_BY_CASE = {}
-S2_BK = 9
-S2_BK_BY_CASE = {}
-# Stage-2 route stores: 9 keeps aiter's stores (4 bytes of MXFP8 values and one byte per
-# scale). 0 stores 16 bytes of bf16 per lane and 2 the same with the nt bit: bf16 route
-# rows only, aiter's epilogue refuses them on MXFP8 rows.
-S2_STORE_CM = 9
-S2_STORE_CM_BY_CASE = {}
-# Stage-2 weight loads with the nt bit (1) or without (0); 9 keeps the served choice.
-S2_B_NT = 9
-S2_B_NT_BY_CASE = {}
-# Stage-2 epilogue: 0 aiter's. 1 to 5 are _g2_epilog_fast of this file (1 route weights
-# and ids loaded before the K loop, 2 loaded together by the first epilogue step, 3 loaded
-# just before the drain wait ahead of the last K step, 5 one weight and id per lane): it
-# is written for bf16 route rows and asserts on MXFP8 rows.
-S2_FAST_EPI = 0
-S2_FAST_EPI_BY_CASE = {}
-# Stage-2 weight loads nt on the last block of an expert only (A-resident body, 32-row tiles)
-S2_LAST_NT = 0
-S2_LAST_NT_BY_CASE = {"le1024": 7, "le1536": 7}
-# Stage-2 64-row tiles with the half skip: load the expert id and the half-skip row with
-# the block count, not after its test (1), or after it (0)
-S2_EARLY_EID = 1
-S2_EARLY_EID_BY_CASE = {"gt1536": 0}
-# Stage-1 tile order above 1,024 rows: runs of this many blocks per XCD dealt round-robin,
-# without the wait for the valid block count (0: the served XCD remap)
-S1_XCD_CHUNK = 1
-S1_XCD_CHUNK_BY_CASE = {"le1536": 4, "gt1536": 0}
-# The same at 513 to 1,024 rows (two-launch path, no half skip): 0 keeps the served remap
-# that waits for the valid block count
-S1_XCD_CHUNK_LOW = 0
-S1_XCD_CHUNK_LOW_BY_CASE = {}
-# Stage-2 waves per SIMD that the register allocation must allow; 9 sets none.
-S2_WAVES_PER_EU = 9
-S2_WAVES_PER_EU_BY_CASE = {}
-# waves per SIMD the stage-1 compiler must fit its VGPRs to (9 keeps the compiler's choice)
-S1_VGPR_WAVES = 9
-S1_VGPR_WAVES_BY_CASE = {}
-# K tiles that the stage-1 B (weight) loads run ahead of their MFMAs: 1 as served, 2 deeper
-S1_B_DEPTH = 2
-S1_B_DEPTH_BY_CASE = {}
-# 1: the A rows of padding read past the end of X (zeros, no memory request), 0: row 0 as served
-S1_A_PAD_OOB = 1
-S1_A_PAD_OOB_BY_CASE = {}
-# 1: a stage-1 block (tile_m 64) whose upper half is padding skips its MFMAs and A reads
-S1_HALF_SKIP = 1
-S1_HALF_SKIP_BY_CASE = {}
-# 1: the stage-1 MFMAs take the A rows pair by pair (tile_m 64 and up), 0: K-major as served
-S1_A_ROW_MAJOR = 0
-S1_A_ROW_MAJOR_BY_CASE = {}
-# Stage-2 epilogue inside the one-launch kernel: 0 aiter's. 1 to 5 are the epilogues of
-# S2_FAST_EPI with 16-byte route stores and 6 is aiter's with 16-byte route stores: bf16
-# route rows only.
-FUSE_S2_EPI = 0
-FUSE_S2_EPI_BY_CASE = {}
-# Stage 1 (two-launch path): the prologue barrier waits for the A DMAs only,
-# not for the first weight tile.
-S1_B0_LATE = 1
-S1_B0_LATE_BY_CASE = {}
-# Stage 1 (two-launch path): three LDS buffers for A, DMA two halves ahead.
-S1_A_RING3 = 1
-S1_A_RING3_BY_CASE = {}
-# Reduction threads per workgroup (0 keeps the served 1024, of which 384 idle)
-RED_BLOCK = 640
-RED_BLOCK_BY_CASE = {}
-# Reduction kernel arguments preloaded into SGPRs (dwords, 0 off)
-RED_KARG = 11
-RED_KARG_BY_CASE = {"gt1536": 0}
-# Reduction scale bytes as buffer loads with the route in soffset (1) or global loads (0)
-RED_SC_BUF = 1
-RED_SC_BUF_BY_CASE = {"gt1536": 0}
-
-# With bf16 route rows (the stage-2 build has out_dtype="bf16"), the five choices above
-# that are off or at aiter's value because their code handles bf16 rows only.
-BF16_ROWS = {
-    "FUSE_S2_EPI": 5,
-    "S2_STORE_CM": 0,
-    "S2_FAST_EPI": 5,
+_FUSE_OCC = 3
+# Stage-1 build arguments over the served ones, by range.
+_STAGE1_TWO_LAUNCH = {
+    "b_prefetch_depth": 2,
+    "a_pad_oob": True,
+    "s1_b0_late": True,
+    "s1_a_ring3": True,
 }
-
-
-def _choice(value, by_case, case):
-    return by_case.get(case, value)
+_STAGE1 = {
+    "le512": {"b_prefetch_depth": 2, "a_pad_oob": True, "b_lnt": True},
+    "le1024": {
+        **_STAGE1_TWO_LAUNCH,
+        "waves_per_eu": 2,
+        "xcd_swizzle": 1,
+        "b_nt": 2,
+        "b_lnt": True,
+        "karg_preload": 16,
+    },
+    "le1536": {
+        **_STAGE1_TWO_LAUNCH,
+        "waves_per_eu": 2,
+        "b_nt": 2,
+        "b_lnt": True,
+        "karg_preload": 16,
+        "half_dead_skip": True,
+        "xcd_chunk": 4,
+    },
+    "gt1536": {**_STAGE1_TWO_LAUNCH, "half_dead_skip": True},
+}
+# Arguments of moe_fused_s12._build_v2 (up to 512 rows) and the stage-2 tile width.
+_ONE_LAUNCH_BN = 512
+_ONE_LAUNCH = {
+    "a_resident": 2,
+    "apad": True,
+    "lastnt": 7,
+    "xcd_order": True,
+    "karg_preload": 8,
+    "early_eid": True,
+}
+# Stage-2 build arguments over the served ones (two-launch path), by range. The tiles
+# have 32 rows up to 1,024 rows and 64 above (g2_hskip).
+_STAGE2_TWO_LAUNCH = {"g2_spart": -2, "g2_a_resident": 2, "g2_apad": True}
+_STAGE2 = {
+    "le1024": {**_STAGE2_TWO_LAUNCH, "g2_lastnt": 7, "g2_karg_preload": 16},
+    "le1536": {
+        **_STAGE2_TWO_LAUNCH,
+        "g2_lastnt": 7,
+        "g2_karg_preload": 16,
+        "g2_hskip": True,
+        "g2_early_eid": True,
+    },
+    "gt1536": {**_STAGE2_TWO_LAUNCH, "g2_hskip": True, "g2_greedy": False},
+}
+# Reduction build arguments over the served ones, by range (sc_buf: MXFP8 rows only).
+_REDUCTION = {
+    "le512": {"block_threads": 640, "karg_preload": 11, "sc_buf": True},
+    "le1024": {"block_threads": 640, "karg_preload": 11, "sc_buf": True},
+    "le1536": {"block_threads": 640, "karg_preload": 11, "sc_buf": True},
+    "gt1536": {"block_threads": 640},
+}
 
 
 @functools.cache
 def _stage1(kwargs_items):
-    return compile_mixed_moe_gemm1_common(**dict(kwargs_items))
+    return _common.compile_mixed_moe_gemm1_common(**dict(kwargs_items))
 
 
 @functools.cache
 def _stage2(config_items):
-    return compile_gemm2_a4w4_port(**dict(config_items))
+    return _mxd.compile_gemm2_a4w4_port(**dict(config_items))
 
 
 @functools.cache
 def _reduction(kwargs_items):
-    return compile_moe_reduction(**dict(kwargs_items))
+    return _moe_reduce.compile_moe_reduction(**dict(kwargs_items))
 
 
 _FAST = {}
@@ -281,7 +173,7 @@ def _args_red(plan):
 def _moe_full(plan):
     """Run the expert kernels of one call: stage 1, stage 2 and the reduction.
 
-    plan.case          the name of the case
+    plan.case          the row-count range of the call (_case)
     plan.rows           rows of the call
     plan.s1_kwargs      the build arguments of stage 1 as served for this row count
     plan.s1_args        the launch arguments of stage 1 (the stream is last)
@@ -294,137 +186,32 @@ def _moe_full(plan):
                         must be all zero again when the call ends
     """
     rec = []
-    kwargs = dict(plan.s1_kwargs)
-    for name, value, by_case in (
-        ("waves_per_eu", S1_WAVES_PER_EU, S1_WAVES_PER_EU_BY_CASE),
-        ("xcd_swizzle", S1_XCD_SWIZZLE, S1_XCD_SWIZZLE_BY_CASE),
-        ("b_nt", S1_B_NT, S1_B_NT_BY_CASE),
-    ):
-        chosen = _choice(value, by_case, plan.case)
-        if chosen != 9:
-            kwargs[name] = chosen
-    vgpr_waves = _choice(S1_VGPR_WAVES, S1_VGPR_WAVES_BY_CASE, plan.case)
-    if vgpr_waves != 9 and plan.rows > _choice(FUSE_MAX_ROWS, {}, plan.case):
-        kwargs["vgpr_waves"] = vgpr_waves
-    if _choice(S1_A_ROW_MAJOR, S1_A_ROW_MAJOR_BY_CASE, plan.case) and plan.rows > 1024:
-        kwargs["a_row_major_order"] = 1
-    b_depth = _choice(S1_B_DEPTH, S1_B_DEPTH_BY_CASE, plan.case)
-    if b_depth != 1:
-        kwargs["b_prefetch_depth"] = b_depth
-    if _choice(S1_A_PAD_OOB, S1_A_PAD_OOB_BY_CASE, plan.case):
-        kwargs["a_pad_oob"] = 1
-    if _choice(S1_HALF_SKIP, S1_HALF_SKIP_BY_CASE, plan.case) and plan.rows > 1024:
-        kwargs["half_dead_skip"] = 1
-        xch = _choice(S1_XCD_CHUNK, S1_XCD_CHUNK_BY_CASE, plan.case)
-        if xch:
-            kwargs["xcd_chunk"] = xch
-    elif plan.rows > _choice(FUSE_MAX_ROWS, {}, plan.case):
-        xch = _choice(S1_XCD_CHUNK_LOW, S1_XCD_CHUNK_LOW_BY_CASE, plan.case)
-        if xch:
-            kwargs["xcd_chunk"] = xch
-    if _choice(S1_B0_LATE, S1_B0_LATE_BY_CASE, plan.case) and plan.rows > _choice(
-        FUSE_MAX_ROWS, {}, plan.case
-    ):
-        kwargs["s1_b0_late"] = 1
-    if _choice(S1_A_RING3, S1_A_RING3_BY_CASE, plan.case) and plan.rows > _choice(
-        FUSE_MAX_ROWS, {}, plan.case
-    ):
-        kwargs["s1_a_ring3"] = 1
-    fuse_bs_nt = _choice(FUSE_S1_BS_NT, FUSE_S1_BS_NT_BY_CASE, plan.case)
-    if fuse_bs_nt and plan.rows <= _choice(FUSE_MAX_ROWS, {}, plan.case):
-        kwargs["bs_nt"] = fuse_bs_nt
-    if (
-        _choice(FUSE_S1_LNT, FUSE_S1_LNT_BY_CASE, plan.case)
-        and kwargs.get("b_nt")
-        and plan.rows <= _choice(FUSE_MAX_ROWS, {}, plan.case)
-    ):
-        kwargs["b_lnt"] = _choice(FUSE_S1_LNT, FUSE_S1_LNT_BY_CASE, plan.case)
-    if _choice(S1_LNT_2L, S1_LNT_2L_BY_CASE, plan.case) and plan.rows > _choice(
-        FUSE_MAX_ROWS, {}, plan.case
-    ):
-        kwargs["b_nt"] = 2
-        kwargs["b_lnt"] = 1
-    s1_karg = _choice(S1_KARG_PRELOAD, S1_KARG_PRELOAD_BY_CASE, plan.case)
-    if s1_karg and plan.rows > _choice(FUSE_MAX_ROWS, {}, plan.case):
-        kwargs["karg_preload"] = s1_karg
-    exe1 = _stage1(tuple(sorted(kwargs.items())))
-    if plan.rows <= _choice(FUSE_MAX_ROWS, {}, plan.case):
-        config = dict(plan.s2_config)
-        fuse_bn = _choice(FUSE_S2_BN, FUSE_S2_BN_BY_CASE, plan.case)
-        if fuse_bn != 9:
-            config["BN"] = fuse_bn
+    exe1 = _stage1(tuple(sorted({**plan.s1_kwargs, **_STAGE1[plan.case]}.items())))
+    if plan.rows <= _FUSE_MAX_ROWS:
+        config = {**plan.s2_config, "BN": _ONE_LAUNCH_BN}
         fused = _fused_s12._build_v2(
-            id(exe1),
-            tuple(config[name] for name in G2_KEY),
-            FUSE_OCC,
-            a_resident=FUSE_S2_DEEP,
-            apad=bool(FUSE_S2_APAD),
-            lastnt=FUSE_S2_LNT if FUSE_S2_B_CM else 0,
-            xcd_order=FUSE_S2_ORDER == 3 and kwargs.get("xcd_swizzle") == 1,
-            karg_preload=FUSE_KARG_PRELOAD,
-            early_eid=bool(FUSE_S2_EPRE),
+            id(exe1), tuple(config[name] for name in G2_KEY), _FUSE_OCC, **_ONE_LAUNCH
         )
-        _dispatch(
-            fused,
-            *plan.s1_args[:-1],
-            *plan.s2_args[:-1],
-            plan.workspace,
-            plan.s2_args[-1],
-        )
+        _dispatch(fused, *_args_fused(plan))
         rec.append((fused, _args_fused))
     else:
         _dispatch(exe1, *plan.s1_args)
         rec.append((exe1, _args_s1))
-        config = dict(plan.s2_config)
-        spart = _choice(S2_SPART, S2_SPART_BY_CASE, plan.case)
-        if spart != 9:
-            config["g2_spart"] = spart
-        if _choice(S2_GREEDY, S2_GREEDY_BY_CASE, plan.case) == 0:
-            config["g2_greedy"] = False
-        if _choice(S2_LLVM, S2_LLVM_BY_CASE, plan.case) == 2:
-            config["g2_karg_preload"] = 16
-        if _choice(S2_A_RESIDENT, S2_A_RESIDENT_BY_CASE, plan.case):
-            config["g2_a_resident"] = _choice(S2_B_DEPTH, S2_B_DEPTH_BY_CASE, plan.case)
-            if _choice(S2_A_PAD_OOB, S2_A_PAD_OOB_BY_CASE, plan.case) and spart == -2:
-                config["g2_apad"] = True
-                if (
-                    _choice(S2_HALF_SKIP, S2_HALF_SKIP_BY_CASE, plan.case)
-                    and config["BM"] == 64
-                ):
-                    config["g2_hskip"] = True
-                    if _choice(S2_EARLY_EID, S2_EARLY_EID_BY_CASE, plan.case):
-                        config["g2_early_eid"] = True
-            if _choice(S2_LAST_NT, S2_LAST_NT_BY_CASE, plan.case):
-                config["g2_lastnt"] = _choice(S2_LAST_NT, S2_LAST_NT_BY_CASE, plan.case)
-        s2_args = plan.s2_args
-        exe2 = _stage2(tuple(sorted(config.items())))
-        _dispatch(exe2, *s2_args)
-        if s2_args is plan.s2_args:
-            rec.append((exe2, _args_s2))
-        else:
-            rec.append(None)  # rescaled launch arguments: no fast path
-    rkw = dict(plan.reduce_kwargs)
-    red_block = _choice(RED_BLOCK, RED_BLOCK_BY_CASE, plan.case)
-    if red_block:
-        rkw["block_threads"] = red_block
-    red_karg = _choice(RED_KARG, RED_KARG_BY_CASE, plan.case)
-    if red_karg:
-        rkw["karg_preload"] = red_karg
-    if (
-        _choice(RED_SC_BUF, RED_SC_BUF_BY_CASE, plan.case)
-        and rkw.get("dtype_str") == "fp8"
-    ):
-        rkw["sc_buf"] = True
+        exe2 = _stage2(tuple(sorted({**plan.s2_config, **_STAGE2[plan.case]}.items())))
+        _dispatch(exe2, *plan.s2_args)
+        rec.append((exe2, _args_s2))
+    rkw = {**plan.reduce_kwargs, **_REDUCTION[plan.case]}
+    if rkw["dtype_str"] != "fp8":
+        rkw.pop("sc_buf", None)
     exer = _reduction(tuple(sorted(rkw.items())))
     _dispatch(exer, *plan.reduce_args)
     rec.append((exer, _args_red))
-    if None not in rec:
-        _FAST[(plan.case, plan.rows)] = (
-            plan.s1_kwargs,
-            plan.s2_config,
-            plan.reduce_kwargs,
-            tuple(rec),
-        )
+    _FAST[(plan.case, plan.rows)] = (
+        plan.s1_kwargs,
+        plan.s2_config,
+        plan.reduce_kwargs,
+        tuple(rec),
+    )
 
 
 def moe(plan):
@@ -454,22 +241,8 @@ def moe(plan):
 
 
 # ---------------------------------------------------------------------------
-# Part 6: use by a served fused_moe call
+# Use by a served fused_moe call
 # ---------------------------------------------------------------------------
-import contextlib
-import importlib
-import threading
-import types
-
-import torch
-
-import aiter.ops.flydsl.moe_kernels as _mk
-from aiter import logger as _logger
-from aiter.ops.flydsl.kernels import mixed_moe_gemm_2stage_common as _common
-from aiter.ops.flydsl.kernels import moe_reduce as _moe_reduce
-from aiter.ops.flydsl.kernels import mxmoe_dispatcher as _mxd
-from aiter.ops.flydsl.kernels.tensor_shim import ptr_arg as _ptr_arg
-
 _D, _E, _TOPK, _INTER, _PAD = 5120, 385, 7, 640, 64
 # the build arguments of the served reduction, by the format of the route rows
 _REDUCE_KWARGS = {
@@ -512,9 +285,9 @@ def _bucket(rows):
 
 
 def _case(rows):
-    """The key of the _BY_CASE values of part 5 for a call: its row-count range. The
-    values of a range were measured at 384, 768 and 1,536 rows; above 1,536 rows the
-    values that gain up to there gain nothing and are off."""
+    """The row-count range of a call, the key of the build-choice tables. The choices
+    of a range were measured at 384, 768 and 1,536 rows; above 1,536 rows those that
+    gain up to there gain nothing and are off."""
     if rows <= 512:
         return "le512"
     if rows <= 1024:
