@@ -43,7 +43,9 @@ Use: AITER_MOE_DSV41_VERIFY=1 in the environment, or `with moe_dsv41_verify.enab
 A fused_moe call whose stage-1, stage-2 and reduction launches are the builds that
 aiter/configs/model_configs/dsv41_e385_verify_xcd_tuned_fmoe.csv gives this shape is then
 launched by moe(plan) of this file, with the stage-1 FP8 rule of the served build
-(AITER_MOE_S1_FP8_EXACT set or not). Every other call is launched as before.
+(AITER_MOE_S1_FP8_EXACT set or not). Every other call is launched as before, and so is
+the one call during which the environment switch installs the module (the first FlyDSL
+MoE call of the process, which imports moe_kernels.py).
 """
 
 import os
@@ -6362,228 +6364,176 @@ def compile_moe_reduction(
 # ---------------------------------------------------------------------------
 # A call of at most this many rows runs stage 1 and stage 2 in one launch.
 FUSE_MAX_ROWS = 512
-FUSE_MAX_ROWS_VALUES = [0, 512, 1024, 2048]
 # workgroups per CU that the LDS of the one-launch kernel allows
 FUSE_OCC = 3
-FUSE_OCC_VALUES = [2, 3, 4]
 # One-launch kernel: the stage-2 tiles take the A-resident body of the two-launch stage 2
 # with this B_DEPTH, weight loads B_DEPTH - 1 K tiles ahead (0: aiter's body)
 FUSE_S2_DEEP = 2
-FUSE_S2_DEEP_VALUES = [0, 2]
 FUSE_S2_DEEP_BY_CASE = {}
 # One-launch kernel: columns of a stage-2 tile (9 keeps the served 256). 512 is faster
 # with the A-resident body and slower with aiter's.
 FUSE_S2_BN = 512
-FUSE_S2_BN_VALUES = [256, 512, 9]
 FUSE_S2_BN_BY_CASE = {}
 # One-launch kernel: cache bits of the stage-2 weight loads (2: nt)
 FUSE_S2_B_CM = 2
-FUSE_S2_B_CM_VALUES = [0, 2]
 FUSE_S2_B_CM_BY_CASE = {}
 # One-launch kernel: order of the stage-2 tiles (1: blocks in the order in which stage 1
 # finishes them, position p of each XCD's range before p + 1)
 FUSE_S2_ORDER = 3
-FUSE_S2_ORDER_VALUES = [0, 1, 2, 3]
 FUSE_S2_ORDER_BY_CASE = {}
 # One-launch kernel: stage-2 A rows of padding load nothing (as g2_apad of stage 2)
 FUSE_S2_APAD = 1
-FUSE_S2_APAD_VALUES = [0, 1]
 # One-launch kernel with FUSE_S2_APAD: stage-2 tiles skip their upper 16 rows when these
 # are all padding
 FUSE_S2_HSKIP = 0
-FUSE_S2_HSKIP_VALUES = [0, 1]
 # One-launch kernel: kernel arguments preloaded into SGPRs (the head's come first)
 FUSE_KARG_PRELOAD = 8
-FUSE_KARG_PRELOAD_VALUES = [0, 8]
 # One-launch kernel: a stage-2 tile loads its expert ids with the first read of its
 # counter, and its body takes them (no expert-id load after the poll's barrier)
 FUSE_S2_EPRE = 1
-FUSE_S2_EPRE_VALUES = [0, 1]
 # One-launch kernel with FUSE_S2_B_CM: nt only on the last block of an expert
 # (bits as S2_LAST_NT: 1 K tiles past the first, 2 also K tile 0, 4 the weight scales)
 FUSE_S2_LNT = 7
-FUSE_S2_LNT_VALUES = [0, 3, 7]
 # One-launch kernel: the nt bit of FUSE_S2_B_CM only on the blocks of experts with one block
 FUSE_S2_NT_SINGLE_ONLY = 0
 # One-launch kernel with FUSE_S2_B_CM: cache bits of the stage-2 weight-scale loads
 FUSE_S2_BS_CM = 2
-FUSE_S2_BS_CM_VALUES = [0, 2]
-FUSE_S2_NT_SINGLE_ONLY_VALUES = [0, 1]
 # One-launch kernel: cache bits of the stage-1 weight-scale loads (2: nt)
 FUSE_S1_BS_NT = 0
-FUSE_S1_BS_NT_VALUES = [0, 2]
 FUSE_S1_BS_NT_BY_CASE = {}
 # One-launch kernel: stage-1 nt weight loads (served b_nt) only on the last block of an
 # expert, by a block-uniform branch between two bodies
 FUSE_S1_LNT = 1
-FUSE_S1_LNT_VALUES = [0, 1, 2]
 FUSE_S1_LNT_BY_CASE = {}
 # Two-launch stage 1 (without the half-skip body): nt weight loads only on the last
 # block of an expert
 S1_LNT_2L = 1
-S1_LNT_2L_VALUES = [0, 1]
-S1_LNT_2L_BY_CASE = {"prev": 0}
+S1_LNT_2L_BY_CASE = {"gt1536": 0}
 # Stage-1 build choices. 9 keeps what the served configuration has for the row count:
 # waves per SIMD 2 up to 512 rows and 3 above; XCD swizzle 1, 4, 1 and the cache bits
 # of the weight loads 2, 0, 0 at 384, 768 and 1,536 rows.
 S1_WAVES_PER_EU = 2
-S1_WAVES_PER_EU_VALUES = [2, 3, 4, 9]
-S1_WAVES_PER_EU_BY_CASE = {"prev": 9}
+S1_WAVES_PER_EU_BY_CASE = {"gt1536": 9}
 S1_XCD_SWIZZLE = 1
-S1_XCD_SWIZZLE_VALUES = [0, 1, 4, 9]
-S1_XCD_SWIZZLE_BY_CASE = {"prev": 9}
+S1_XCD_SWIZZLE_BY_CASE = {"gt1536": 9}
 S1_B_NT = 9
-S1_B_NT_VALUES = [0, 2, 9]
 S1_B_NT_BY_CASE = {}
 # Stage-2 tile order: 9 keeps the served spatial partitioner, -1 gives each XCD a
 # contiguous run of (m, n) tiles.
 S2_SPART = -2
-S2_SPART_VALUES = [-2, -1, 9]
 S2_SPART_BY_CASE = {}
 # Stage-2 tile height (rows) when it is below the sort block: tiles of a sort block that
 # hold only padding exit; 9 keeps the served one.
 S2_BM = 9
-S2_BM_VALUES = [32, 9]
 S2_BM_BY_CASE = {}
 # 1: stage 2 keeps every K tile of A in its own LDS slot (all A loads before the K loop,
 # no barrier between K steps), 0: three slots as served
 S2_A_RESIDENT = 1
-S2_A_RESIDENT_VALUES = [0, 1]
 S2_A_RESIDENT_BY_CASE = {}
 # Stage-2 weight tiles in flight per wave with S2_A_RESIDENT (this file's tile body);
 # 9 keeps aiter's body (2)
 S2_B_DEPTH = 2
-S2_B_DEPTH_VALUES = [2, 3, 4, 9]
 S2_B_DEPTH_BY_CASE = {}
 # Stage-2 output tiles per workgroup with S2_B_DEPTH (same m block, next n blocks; the
 # next tile's first weight loads go out before this tile's route stores); 1 as served
 S2_N_TILES = 1
-S2_N_TILES_VALUES = [1, 2]
 S2_N_TILES_BY_CASE = {}
 # 1: stage-2 A rows of padding read past the end of A (zeros, no memory request), their
 # ids loaded first and the A loads issued after the first weight loads; 0 as served
 S2_A_PAD_OOB = 1
-S2_A_PAD_OOB_VALUES = [0, 1]
 S2_A_PAD_OOB_BY_CASE = {}
 # 1: a stage-2 tile of 64 rows whose upper half is padding skips its A reads and MFMAs
 # 2: also tiles of 32 rows (their upper 16-row group)
 S2_HALF_SKIP = 1
-S2_HALF_SKIP_VALUES = [0, 1, 2]
 S2_HALF_SKIP_BY_CASE = {}
 # Stage-2 LLVM options: 1 greedy-reverse-local-assignment (as aiter serves a8w4), 2 kernarg preload, 3 both
 S2_LLVM = 0
-S2_LLVM_VALUES = [0, 1, 2, 3]
-S2_LLVM_BY_CASE = {"768xhot": 2, "1536xhot": 2}
+S2_LLVM_BY_CASE = {"le1024": 2, "le1536": 2}
 # Stage 2: the LLVM option greedy-reverse-local-assignment, which aiter sets for a8w4 (9: as aiter, 0: off)
 S2_GREEDY = 9
-S2_GREEDY_VALUES = [0, 9]
-S2_GREEDY_BY_CASE = {"prev": 0}
+S2_GREEDY_BY_CASE = {"gt1536": 0}
 # Stage 1 (two-launch path): kernel arguments preloaded into SGPRs (count, 0 off)
 S1_KARG_PRELOAD = 0
-S1_KARG_PRELOAD_VALUES = [0, 16]
-S1_KARG_PRELOAD_BY_CASE = {"768xhot": 16, "1536xhot": 16}
+S1_KARG_PRELOAD_BY_CASE = {"le1024": 16, "le1536": 16}
 # Stage-2 tile width along the outputs and along K; 9 keeps the served one.
 S2_BN = 9
-S2_BN_VALUES = [128, 256, 512, 9]
 S2_BN_BY_CASE = {}
 S2_BK = 9
-S2_BK_VALUES = [128, 9]
 S2_BK_BY_CASE = {}
 # Stage-2 route stores: 9 keeps aiter's stores (4 bytes of MXFP8 values and one byte per
 # scale). 0 stores 16 bytes of bf16 per lane and 2 the same with the nt bit: bf16 route
 # rows only, aiter's epilogue refuses them on MXFP8 rows.
 S2_STORE_CM = 9
-S2_STORE_CM_VALUES = [9]
 S2_STORE_CM_BY_CASE = {}
 # Stage-2 weight loads with the nt bit (1) or without (0); 9 keeps the served choice.
 S2_B_NT = 9
-S2_B_NT_VALUES = [0, 1, 9]
 S2_B_NT_BY_CASE = {}
 # Stage-2 epilogue: 0 aiter's. 1 to 5 are _g2_epilog_fast of this file (1 route weights
 # and ids loaded before the K loop, 2 loaded together by the first epilogue step, 3 loaded
 # just before the drain wait ahead of the last K step, 5 one weight and id per lane): it
 # is written for bf16 route rows and asserts on MXFP8 rows.
 S2_FAST_EPI = 0
-S2_FAST_EPI_VALUES = [0]
 S2_FAST_EPI_BY_CASE = {}
 # Stage-2 weight loads nt on the last block of an expert only (A-resident body, 32-row tiles)
 S2_LAST_NT = 0
-S2_LAST_NT_VALUES = [0, 1, 3, 5, 7]
-S2_LAST_NT_BY_CASE = {"768xhot": 7, "1536xhot": 7}
+S2_LAST_NT_BY_CASE = {"le1024": 7, "le1536": 7}
 # Stage-2 64-row tiles with the half skip: load the expert id and the half-skip row with
 # the block count, not after its test (1), or after it (0)
 S2_EARLY_EID = 1
-S2_EARLY_EID_VALUES = [0, 1]
-S2_EARLY_EID_BY_CASE = {"prev": 0}
+S2_EARLY_EID_BY_CASE = {"gt1536": 0}
 # Stage-1 tile order above 1,024 rows: runs of this many blocks per XCD dealt round-robin,
 # without the wait for the valid block count (0: the served XCD remap)
 S1_XCD_CHUNK = 1
-S1_XCD_CHUNK_VALUES = [0, 1, 4, 16]
-S1_XCD_CHUNK_BY_CASE = {"1536xhot": 4, "prev": 0}
+S1_XCD_CHUNK_BY_CASE = {"le1536": 4, "gt1536": 0}
 # The same at 513 to 1,024 rows (two-launch path, no half skip): 0 keeps the served remap
 # that waits for the valid block count
 S1_XCD_CHUNK_LOW = 0
-S1_XCD_CHUNK_LOW_VALUES = [0, 1, 2, 4]
 S1_XCD_CHUNK_LOW_BY_CASE = {}
 # Stage-2 waves per SIMD that the register allocation must allow; 9 sets none.
 S2_WAVES_PER_EU = 9
-S2_WAVES_PER_EU_VALUES = [2, 3, 4, 5, 9]
 S2_WAVES_PER_EU_BY_CASE = {}
 # waves per SIMD the stage-1 compiler must fit its VGPRs to (9 keeps the compiler's choice)
 S1_VGPR_WAVES = 9
-S1_VGPR_WAVES_VALUES = [2, 3, 4, 9]
 S1_VGPR_WAVES_BY_CASE = {}
 # K tiles that the stage-1 B (weight) loads run ahead of their MFMAs: 1 as served, 2 deeper
 S1_B_DEPTH = 2
-S1_B_DEPTH_VALUES = [1, 2]
 S1_B_DEPTH_BY_CASE = {}
 # 1: the A rows of padding read past the end of X (zeros, no memory request), 0: row 0 as served
 S1_A_PAD_OOB = 1
-S1_A_PAD_OOB_VALUES = [0, 1]
 S1_A_PAD_OOB_BY_CASE = {}
 # 1: a stage-1 block (tile_m 64) whose upper half is padding skips its MFMAs and A reads
 S1_HALF_SKIP = 1
-S1_HALF_SKIP_VALUES = [0, 1]
 S1_HALF_SKIP_BY_CASE = {}
 # 1: the stage-1 MFMAs take the A rows pair by pair (tile_m 64 and up), 0: K-major as served
 S1_A_ROW_MAJOR = 0
-S1_A_ROW_MAJOR_VALUES = [0, 1]
 S1_A_ROW_MAJOR_BY_CASE = {}
 # Stage-2 epilogue inside the one-launch kernel: 0 aiter's. 1 to 5 are the epilogues of
 # S2_FAST_EPI with 16-byte route stores and 6 is aiter's with 16-byte route stores: bf16
 # route rows only.
 FUSE_S2_EPI = 0
-FUSE_S2_EPI_VALUES = [0]
 FUSE_S2_EPI_BY_CASE = {}
 # Stage 1 (two-launch path): the prologue barrier waits for the A DMAs only,
 # not for the first weight tile.
 S1_B0_LATE = 1
-S1_B0_LATE_VALUES = [0, 1]
 S1_B0_LATE_BY_CASE = {}
 # Stage 1 (two-launch path): three LDS buffers for A, DMA two halves ahead.
 S1_A_RING3 = 1
-S1_A_RING3_VALUES = [0, 1]
 S1_A_RING3_BY_CASE = {}
 # Reduction threads per workgroup (0 keeps the served 1024, of which 384 idle)
 RED_BLOCK = 640
-RED_BLOCK_VALUES = [0, 128, 320, 640]
 RED_BLOCK_BY_CASE = {}
 # Reduction route loads with the nt bit (1) or as served (0)
 RED_NT = 0
-RED_NT_VALUES = [0, 1]
 RED_NT_BY_CASE = {}
 # Reduction output stores with the nt bit (1) or plain (0)
 RED_NT_STORE = 0
-RED_NT_STORE_VALUES = [0, 1]
 RED_NT_STORE_BY_CASE = {}
 # Reduction kernel arguments preloaded into SGPRs (dwords, 0 off)
 RED_KARG = 11
-RED_KARG_VALUES = [0, 11]
-RED_KARG_BY_CASE = {"prev": 0}
+RED_KARG_BY_CASE = {"gt1536": 0}
 # Reduction scale bytes as buffer loads with the route in soffset (1) or global loads (0)
 RED_SC_BUF = 1
-RED_SC_BUF_VALUES = [0, 1]
-RED_SC_BUF_BY_CASE = {"prev": 0}
+RED_SC_BUF_BY_CASE = {"gt1536": 0}
 
 # With bf16 route rows (the stage-2 build has out_dtype="bf16"), the five choices above
 # that are off or at aiter's value because their code handles bf16 rows only.
@@ -6942,14 +6892,14 @@ def _bucket(rows):
 
 
 def _case(rows):
-    """The key of the _BY_CASE values of part 5 for a call: the row count at which the
-    values of its range were measured, and "prev" above 1,536 rows, where the values
-    before that measurement stay (it gained nothing there)."""
+    """The key of the _BY_CASE values of part 5 for a call: its row-count range. The
+    values of a range were measured at 384, 768 and 1,536 rows; above 1,536 rows the
+    values that gain up to there gain nothing and are off."""
     if rows <= 512:
-        return "384xhot"
+        return "le512"
     if rows <= 1024:
-        return "768xhot"
-    return "1536xhot" if rows <= 1536 else "prev"
+        return "le1024"
+    return "le1536" if rows <= 1536 else "gt1536"
 
 
 def _served_stage1_kwargs(rows):
