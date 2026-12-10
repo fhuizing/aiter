@@ -1946,7 +1946,7 @@ def compile_mixed_moe_gemm1_common(
                 if const_expr(k_main2_py < 0):
                     k_main2_py = 0
                 # B two K tiles ahead: the B loads of a tile are issued a whole
-                # half-iteration earlier than as served.
+                # half-iteration earlier than with b_prefetch_depth 1.
                 b_depth2 = (
                     b_prefetch_depth >= 2
                     and not odd_k_tiles
