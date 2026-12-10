@@ -49,7 +49,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import arith, gpu, ptrtoint, rocdl
+from flydsl.expr import arith, const_expr, gpu, ptrtoint, rocdl
 from flydsl.expr.typing import T
 
 import aiter.ops.flydsl.moe_kernels as mk
@@ -189,6 +189,36 @@ def _counter_hooks(ws, tid, producers, consumers):
         _retire()
 
     return s1_done, s2_wait, s2_done
+
+
+def _counter_wait_pre(ws, tid, producers, experts):
+    """Trace-time: s2_wait for a tile whose expert id e_raw is still in flight.
+
+    The first read of the counter goes out without waiting for the expert id; a block
+    of an invalid expert has no producers and is not waited for.
+    """
+
+    def s2_wait_pre(blk, e_raw):
+        is0 = tid == fx.Int32(0)
+        addr = ws + fx.Int64(fx.Int32(blk)) * fx.Int64(STRIDE)
+
+        @flyc.jit
+        def _wait():
+            if is0:
+                v = _atomic(llvm.AtomicBinOp.add, addr, 0)
+                ok = fx.Uint32(e_raw) < fx.Uint32(experts)
+                n = fx.Int32(0)
+                while ok & (v < producers) & (n < fx.Int32(SPIN_MAX)):
+                    rocdl.s_sleep(1)
+                    v = _atomic(llvm.AtomicBinOp.add, addr, 0)
+                    n = n + fx.Int32(1)
+                if ok & (v < producers):
+                    _atomic(llvm.AtomicBinOp.add, ws + fx.Int64(ERR_OFF), 1)
+
+        _wait()
+        gpu.barrier()
+
+    return s2_wait_pre
 
 
 def _lds_rewind(alloc, hi, final, floor=0):
@@ -517,10 +547,45 @@ class _Composed:
 
 
 @functools.cache
-def _build_v2(id1, key2, occ):
+def _build_v2(
+    id1,
+    key2,
+    occ,
+    a_resident=0,
+    apad=False,
+    lastnt=0,
+    xcd_order=False,
+    karg_preload=0,
+    early_eid=False,
+):
+    """The one-launch kernel of a stage-1 build and a v2-layout stage-2 key.
+
+    The arguments after occ change the schedule only; at their defaults the kernel is
+    the one without them (same name), and each one that is set adds a name tag:
+    a_resident n >= 2 (_ares<n>): the stage-2 tiles take gemm2_body_a_resident (A
+      resident in LDS for every K tile, weight tiles n - 1 K tiles ahead).
+    apad (_apad; a_resident): stage-2 A rows of padding load nothing.
+    lastnt bits (_lnt<bits>; a_resident): stage-2 weight loads with the nt bit on the
+      last block of an expert (bits as compile_gemm2_a4w4_port's g2_lastnt).
+    xcd_order (_xo; stage 1 built with xcd_swizzle 1): the stage-2 tiles take the
+      sort blocks in the order in which stage 1 finishes them: stage 1 gives each XCD
+      a contiguous range of blocks, so position p of every range comes before p + 1,
+      all n tiles of a block run on one XCD, and a tile starts in the range of the
+      stage-1 tiles of its own XCD.
+    karg_preload n (_kp<n>): the first n dwords of the kernel arguments preloaded into
+      SGPRs; the arguments the head reads come first in the kernel signature.
+    early_eid (_epre; a_resident): a stage-2 tile loads its expert id and the next
+      block's with the first read of its counter, and its body takes them.
+    """
+    if (apad or lastnt or early_eid) and not a_resident:
+        raise ValueError("apad, lastnt and early_eid need a_resident")
     m1, lds_target = _stage1_body(C._FUSED_S12_BUILT[id1], occ)
     k = dict(zip(G2_KEY, key2))
+    deep_kw = {}
+    if a_resident:
+        deep_kw.update(g2_a_resident=a_resident, g2_apad=apad, g2_lastnt=lastnt)
     comp = mxd.compile_gemm2_a4w4_port(
+        **deep_kw,
         BM=k["BM"],
         BN=k["BN"],
         BK=k["BK"],
@@ -551,58 +616,100 @@ def _build_v2(id1, key2, occ):
     gnum, m01 = (
         (k["g2_spart"] // 100, k["g2_spart"] % 100) if k["g2_spart"] > 0 else (0, 0)
     )
+    variant = tuple(
+        (tag, value)
+        for tag, value in (
+            ("ares", a_resident),
+            ("apad", apad),
+            ("lnt", lastnt),
+            ("xo", xcd_order),
+            ("kp", karg_preload),
+            ("epre", early_eid),
+        )
+        if value
+    )
     cache_tag = (
         VERSION,
         occ,
         m1["module_name"],
         repr(sorted(m1["kwargs"].items())),
         comp.module_name,
+    ) + variant
+    name = (
+        "moe_fused_s12v2_"
+        + hashlib.md5(repr(cache_tag).encode()).hexdigest()[:12]
+        + "".join(
+            f"_{tag}" if value is True else f"_{tag}{int(value)}"
+            for tag, value in variant
+        )
     )
-    name = "moe_fused_s12v2_" + hashlib.md5(repr(cache_tag).encode()).hexdigest()[:12]
 
-    def tile_of(r, total_m, num_n):
+    def tile_of(r, total_m, num_n, xoff=None):
+        if xcd_order:
+            eight = fx.Int32(8)
+            # runs of num_n tiles dealt round-robin to the XCDs (the rest keeps its
+            # index)
+            xq = r % eight
+            inx = mxd._udiv(r, eight)
+            cw = num_n
+            sup = cw * eight
+            nfull = mxd._udiv(total_m * num_n, sup) * sup
+            ic = mxd._udiv(inx, cw)
+            tl = ic * sup + xq * cw + (inx - ic * cw)
+            r = (r < nfull).select(tl, r)
+            j = mxd._udiv(r, num_n)
+            n_ = r - j * num_n
+            qb = mxd._udiv(total_m, eight)
+            rb = total_m - qb * eight
+            main = qb * eight
+            p = mxd._udiv(j, eight)
+            x = (j - p * eight + xoff) % eight
+            m_main = x * qb + (x < rb).select(x, rb) + p
+            x2 = j - main
+            m_tail = x2 * qb + x2 + qb
+            return (j < main).select(m_main, m_tail), n_
         if gnum > 0:  # the standalone kernel's spatially-local tile order
             return mxd._spart_output_tile_index(r, total_m, num_n, gnum, m01)
         m = mxd._udiv(r, num_n)
         return m, r - m * num_n
 
-    @flyc.kernel(name=name, known_block_size=[256, 1, 1])
-    def fused_v2(
-        a1_out: fx.Pointer,
-        a1_x: fx.Pointer,
-        a1_w: fx.Pointer,
-        a1_sx: fx.Pointer,
-        a1_sw: fx.Pointer,
-        a1_sid: fx.Pointer,
-        a1_eid: fx.Pointer,
-        a1_swt: fx.Pointer,
-        a1_nv: fx.Pointer,
-        a1_bias: fx.Pointer,
-        a1_osc: fx.Pointer,
-        i1_tokens: fx.Int32,
-        i1_inter: fx.Int32,
-        i1_k: fx.Int32,
-        i1_nblk: fx.Int32,
-        f1_b: fx.Float32,
-        f1_br: fx.Float32,
-        f1_lb: fx.Float32,
-        f1_lbr: fx.Float32,
-        f1_lim: fx.Float32,
-        q_aq: fx.Int64,
-        q_asc: fx.Int64,
-        q_bq: fx.Int64,
-        q_bsc: fx.Int64,
-        q_eids: fx.Int64,
-        q_cum: fx.Int64,
-        q_stids: fx.Int64,
-        q_sw: fx.Int64,
-        q_bias: fx.Int64,
-        j_m: fx.Int32,
-        j_mmb: fx.Int32,
-        j_inter: fx.Int32,
-        j_hidden: fx.Int32,
-        q_out: fx.Int64,
-        a_ws: fx.Pointer,
+    @flyc.jit
+    def _fused_v2_body(
+        a1_out,
+        a1_x,
+        a1_w,
+        a1_sx,
+        a1_sw,
+        a1_sid,
+        a1_eid,
+        a1_swt,
+        a1_nv,
+        a1_bias,
+        a1_osc,
+        i1_tokens,
+        i1_inter,
+        i1_k,
+        i1_nblk,
+        f1_b,
+        f1_br,
+        f1_lb,
+        f1_lbr,
+        f1_lim,
+        q_aq,
+        q_asc,
+        q_bq,
+        q_bsc,
+        q_eids,
+        q_cum,
+        q_stids,
+        q_sw,
+        q_bias,
+        j_m,
+        j_mmb,
+        j_inter,
+        j_hidden,
+        q_out,
+        a_ws,
     ):
         _ = cache_tag
         gx1, gy1 = (fx.Index(g) for g in grid1(i1_inter, i1_nblk))
@@ -612,6 +719,10 @@ def _build_v2(id1, key2, occ):
         s1_done, s2_wait, s2_done = _counter_hooks(
             fx.Int64(ptrtoint(a_ws)), tid, fx.Int32(gx1), num_n
         )
+        if const_expr(early_eid):
+            s2_wait_pre = _counter_wait_pre(
+                fx.Int64(ptrtoint(a_ws)), tid, fx.Int32(gx1), E
+            )
         bid = gpu.block_id("x")
         alloc = fx.SharedAllocator(static=False)
         lds_hi = [0]
@@ -657,11 +768,26 @@ def _build_v2(id1, key2, occ):
             wave = rocdl.readfirstlane(T.i32, _to_raw(tid // fx.Int32(64)))
             total_m = mxd._udiv(fx.Int32(global_typed_ptr(q_cum, T.i32)[0]), BM)
             if r < total_m * num_n:
-                m, n = tile_of(r, total_m, num_n)
-                e_ok = fx.Uint32(
-                    fx.Int32(global_typed_ptr(q_eids, T.i32)[m])
-                ) < fx.Uint32(E)
-                s2_wait(m, e_ok, e_ok)
+                if const_expr(xcd_order):
+                    m, n = tile_of(r, total_m, num_n, fx.Int32(n1) % fx.Int32(8))
+                else:
+                    m, n = tile_of(r, total_m, num_n)
+                if const_expr(early_eid):
+                    # the expert ids load together with the poll's first read, and
+                    # the tile takes them instead of loading them after the barrier
+                    e_raw = fx.Int32(global_typed_ptr(q_eids, T.i32)[m])
+                    nxt_raw = fx.Int32(global_typed_ptr(q_eids, T.i32)[m + fx.Int32(1)])
+                    s2_wait_pre(m, e_raw)
+                    e_pre = rocdl.readfirstlane(T.i32, _to_raw(e_raw))
+                    nxt_pre = rocdl.readfirstlane(T.i32, _to_raw(nxt_raw))
+                    e_ok = fx.Uint32(fx.Int32(e_pre)) < fx.Uint32(E)
+                    pre_kw = {"e_pre": e_pre, "nxt_pre": nxt_pre}
+                else:
+                    e_ok = fx.Uint32(
+                        fx.Int32(global_typed_ptr(q_eids, T.i32)[m])
+                    ) < fx.Uint32(E)
+                    s2_wait(m, e_ok, e_ok)
+                    pre_kw = {}
                 tile2(
                     q_aq,
                     q_asc,
@@ -681,10 +807,167 @@ def _build_v2(id1, key2, occ):
                     j_inter,
                     j_hidden,
                     lds,
+                    **pre_kw,
                 )
                 gpu.barrier()
                 s2_done(m, e_ok, e_ok)
             _lds_rewind(alloc, lds_hi, True, lds_target)
+
+    if karg_preload:
+
+        @flyc.kernel(name=name, known_block_size=[256, 1, 1])
+        def fused_v2(
+            a1_nv: fx.Pointer,
+            a1_eid: fx.Pointer,
+            q_cum: fx.Int64,
+            a_ws: fx.Pointer,
+            i1_inter: fx.Int32,
+            i1_nblk: fx.Int32,
+            j_hidden: fx.Int32,
+            q_eids: fx.Int64,
+            a1_out: fx.Pointer,
+            a1_x: fx.Pointer,
+            a1_w: fx.Pointer,
+            a1_sx: fx.Pointer,
+            a1_sw: fx.Pointer,
+            a1_sid: fx.Pointer,
+            a1_swt: fx.Pointer,
+            a1_bias: fx.Pointer,
+            a1_osc: fx.Pointer,
+            i1_tokens: fx.Int32,
+            i1_k: fx.Int32,
+            f1_b: fx.Float32,
+            f1_br: fx.Float32,
+            f1_lb: fx.Float32,
+            f1_lbr: fx.Float32,
+            f1_lim: fx.Float32,
+            q_aq: fx.Int64,
+            q_asc: fx.Int64,
+            q_bq: fx.Int64,
+            q_bsc: fx.Int64,
+            q_stids: fx.Int64,
+            q_sw: fx.Int64,
+            q_bias: fx.Int64,
+            j_m: fx.Int32,
+            j_mmb: fx.Int32,
+            j_inter: fx.Int32,
+            q_out: fx.Int64,
+        ):
+            _fused_v2_body(
+                a1_out,
+                a1_x,
+                a1_w,
+                a1_sx,
+                a1_sw,
+                a1_sid,
+                a1_eid,
+                a1_swt,
+                a1_nv,
+                a1_bias,
+                a1_osc,
+                i1_tokens,
+                i1_inter,
+                i1_k,
+                i1_nblk,
+                f1_b,
+                f1_br,
+                f1_lb,
+                f1_lbr,
+                f1_lim,
+                q_aq,
+                q_asc,
+                q_bq,
+                q_bsc,
+                q_eids,
+                q_cum,
+                q_stids,
+                q_sw,
+                q_bias,
+                j_m,
+                j_mmb,
+                j_inter,
+                j_hidden,
+                q_out,
+                a_ws,
+            )
+
+    else:
+
+        @flyc.kernel(name=name, known_block_size=[256, 1, 1])
+        def fused_v2(
+            a1_out: fx.Pointer,
+            a1_x: fx.Pointer,
+            a1_w: fx.Pointer,
+            a1_sx: fx.Pointer,
+            a1_sw: fx.Pointer,
+            a1_sid: fx.Pointer,
+            a1_eid: fx.Pointer,
+            a1_swt: fx.Pointer,
+            a1_nv: fx.Pointer,
+            a1_bias: fx.Pointer,
+            a1_osc: fx.Pointer,
+            i1_tokens: fx.Int32,
+            i1_inter: fx.Int32,
+            i1_k: fx.Int32,
+            i1_nblk: fx.Int32,
+            f1_b: fx.Float32,
+            f1_br: fx.Float32,
+            f1_lb: fx.Float32,
+            f1_lbr: fx.Float32,
+            f1_lim: fx.Float32,
+            q_aq: fx.Int64,
+            q_asc: fx.Int64,
+            q_bq: fx.Int64,
+            q_bsc: fx.Int64,
+            q_eids: fx.Int64,
+            q_cum: fx.Int64,
+            q_stids: fx.Int64,
+            q_sw: fx.Int64,
+            q_bias: fx.Int64,
+            j_m: fx.Int32,
+            j_mmb: fx.Int32,
+            j_inter: fx.Int32,
+            j_hidden: fx.Int32,
+            q_out: fx.Int64,
+            a_ws: fx.Pointer,
+        ):
+            _fused_v2_body(
+                a1_out,
+                a1_x,
+                a1_w,
+                a1_sx,
+                a1_sw,
+                a1_sid,
+                a1_eid,
+                a1_swt,
+                a1_nv,
+                a1_bias,
+                a1_osc,
+                i1_tokens,
+                i1_inter,
+                i1_k,
+                i1_nblk,
+                f1_b,
+                f1_br,
+                f1_lb,
+                f1_lbr,
+                f1_lim,
+                q_aq,
+                q_asc,
+                q_bq,
+                q_bsc,
+                q_eids,
+                q_cum,
+                q_stids,
+                q_sw,
+                q_bias,
+                j_m,
+                j_mmb,
+                j_inter,
+                j_hidden,
+                q_out,
+                a_ws,
+            )
 
     @flyc.jit
     def launch(
@@ -732,44 +1015,87 @@ def _build_v2(id1, key2, occ):
         total = gx1 * gy1 + fx.Index(
             j_gb * fx.Int32(fx.Uint32(j_hidden) // fx.Uint32(BN))
         )
-        fused_v2(
-            a1_out,
-            a1_x,
-            a1_w,
-            a1_sx,
-            a1_sw,
-            a1_sid,
-            a1_eid,
-            a1_swt,
-            a1_nv,
-            a1_bias,
-            a1_osc,
-            i1_tokens,
-            i1_inter,
-            i1_k,
-            i1_nblk,
-            f1_b,
-            f1_br,
-            f1_lb,
-            f1_lbr,
-            f1_lim,
-            q_aq,
-            q_asc,
-            q_bq,
-            q_bsc,
-            q_eids,
-            q_cum,
-            q_stids,
-            q_sw,
-            q_bias,
-            j_m,
-            j_mmb,
-            j_inter,
-            j_hidden,
-            q_out,
-            a_ws,
-        ).launch(grid=(total, 1, 1), block=(256, 1, 1), stream=stream)
+        if const_expr(karg_preload):
+            fused_v2(
+                a1_nv,
+                a1_eid,
+                q_cum,
+                a_ws,
+                i1_inter,
+                i1_nblk,
+                j_hidden,
+                q_eids,
+                a1_out,
+                a1_x,
+                a1_w,
+                a1_sx,
+                a1_sw,
+                a1_sid,
+                a1_swt,
+                a1_bias,
+                a1_osc,
+                i1_tokens,
+                i1_k,
+                f1_b,
+                f1_br,
+                f1_lb,
+                f1_lbr,
+                f1_lim,
+                q_aq,
+                q_asc,
+                q_bq,
+                q_bsc,
+                q_stids,
+                q_sw,
+                q_bias,
+                j_m,
+                j_mmb,
+                j_inter,
+                q_out,
+            ).launch(grid=(total, 1, 1), block=(256, 1, 1), stream=stream)
+        else:
+            fused_v2(
+                a1_out,
+                a1_x,
+                a1_w,
+                a1_sx,
+                a1_sw,
+                a1_sid,
+                a1_eid,
+                a1_swt,
+                a1_nv,
+                a1_bias,
+                a1_osc,
+                i1_tokens,
+                i1_inter,
+                i1_k,
+                i1_nblk,
+                f1_b,
+                f1_br,
+                f1_lb,
+                f1_lbr,
+                f1_lim,
+                q_aq,
+                q_asc,
+                q_bq,
+                q_bsc,
+                q_eids,
+                q_cum,
+                q_stids,
+                q_sw,
+                q_bias,
+                j_m,
+                j_mmb,
+                j_inter,
+                j_hidden,
+                q_out,
+                a_ws,
+            ).launch(grid=(total, 1, 1), block=(256, 1, 1), stream=stream)
 
+    if karg_preload:
+        launch.compile_hints.setdefault("llvm_options", {})[
+            "amdgpu-kernarg-preload-count"
+        ] = int(karg_preload)
     return launch
 
 
