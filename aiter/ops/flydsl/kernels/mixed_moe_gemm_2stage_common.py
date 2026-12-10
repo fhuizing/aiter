@@ -56,7 +56,7 @@ from .mfma_preshuffle_pipeline import (
     tile_chunk_coord_i32,
     xcd_remap_grid,
 )
-from .tensor_shim import ptr_rsrc
+from .tensor_shim import _to_raw, ptr_rsrc
 
 _VALID_A_DTYPES = frozenset(("fp8", "fp16", "bf16", "int8", "fp4"))
 _VALID_B_DTYPES = frozenset(("fp8", "fp16", "int8", "int4", "fp4", "mxfp4"))
@@ -114,6 +114,17 @@ barrier = _barrier
 _FUSED_S12_HOOKS = {}
 # id(launcher) -> body, grid and build data of a stage-1 / stage-2 build
 _FUSED_S12_BUILT = {}
+# The schedule arguments of compile_mixed_moe_gemm1_common and their defaults.
+_STAGE1_SCHEDULE_DEFAULTS = {
+    "b_prefetch_depth": 1,
+    "a_pad_oob": False,
+    "half_dead_skip": False,
+    "xcd_chunk": 0,
+    "s1_b0_late": False,
+    "s1_a_ring3": False,
+    "karg_preload": 0,
+    "b_lnt": False,
+}
 
 
 def _block_id(axis):
@@ -191,6 +202,14 @@ def compile_mixed_moe_gemm1_common(
     v2_output_layout: bool = False,
     stage2_skips_inter_pad: bool = False,
     fp8_exact: bool | None = None,
+    b_prefetch_depth: int = 1,
+    a_pad_oob: bool = False,
+    half_dead_skip: bool = False,
+    xcd_chunk: int = 0,
+    s1_b0_late: bool = False,
+    s1_a_ring3: bool = False,
+    karg_preload: int = 0,
+    b_lnt: bool = False,
 ):
     """Compile stage1 kernel: act(X @ W_gate.T, X @ W_up.T) -> [tokens*topk, inter_dim].
 
@@ -198,6 +217,25 @@ def compile_mixed_moe_gemm1_common(
     the bf16 output followed by fused_dynamic_mxfp8_quant_moe_sort (values rounded
     to bf16, amax floored at 1e-10, e8m0 = ceil_pow2(amax / 448)), so its MXFP8
     codes and scales equal the two-kernel path bit for bit.
+
+    The arguments after fp8_exact change the schedule only, never the result; at
+    their defaults the build is the one without them (same kernel name), and each
+    one that is set adds a tag to the name:
+    b_prefetch_depth 2: the weight loads run two K tiles ahead of their MFMAs (_bd2).
+    a_pad_oob: an A row of padding reads past the end of X, which returns zeros
+      without a memory request, instead of reading row 0 (_apo).
+    half_dead_skip: a block of 64 rows whose upper half is padding skips the A reads
+      and MFMAs of that half (_hds).
+    xcd_chunk n: runs of n blocks (with all their N tiles) per XCD, dealt round-robin,
+      instead of xcd_swizzle's remap, which waits for the valid block count (_xchN).
+    s1_b0_late: with use_async_copy, the prologue barrier waits for the A DMAs only;
+      the first weight tile stays in flight past it (_b0l).
+    s1_a_ring3: with use_async_copy and b_prefetch_depth 2, a third LDS buffer for A,
+      so each A DMA has two half-iterations to land (_ar3).
+    karg_preload n: the first n dwords of the kernel arguments preloaded into SGPRs;
+      the arguments the head reads first lead the signature (_kpN).
+    b_lnt: with b_nt, the nt bit only on the weight loads of the last block of an
+      expert; the blocks before it leave the weights in L2 for the next one (_blnt).
     """
     if fp8_exact is None:
         # Builds with an xcd_swizzle get the exact rule only if listed in
@@ -212,6 +250,11 @@ def compile_mixed_moe_gemm1_common(
             ]
         )
     _fused_s12_kwargs = dict(locals())  # the build arguments, to rebuild the body
+    # without the schedule arguments at their defaults: a build without them records
+    # the arguments it was given
+    for _name, _default in _STAGE1_SCHEDULE_DEFAULTS.items():
+        if _fused_s12_kwargs[_name] == _default:
+            del _fused_s12_kwargs[_name]
     heterogeneous_b = shared_expert_id is not None
     if heterogeneous_b and shared_expert_id != experts - 1:
         raise ValueError(
@@ -354,6 +397,14 @@ def compile_mixed_moe_gemm1_common(
     module_name = (
         f"mfma_moe1_silu_mul_a{a_dtype}_w{b_dtype}_{out_s}"
         f"_t{tile_m}x{tile_n}x{tile_k}_pm{persist_m}{fp4q_tag}{fp8q_tag}{sort_tag}{async_tag}{sk_tag}{kw_tag}{go_tag}{gui_tag}{as1_tag}{xcd_tag}{act_tag}{v2out_tag}{heterogeneous_tag}{shared_clamp_tag}_v{kernel_version}"
+        + (f"_bd{b_prefetch_depth}" if b_prefetch_depth != 1 else "")
+        + ("_apo" if a_pad_oob else "")
+        + ("_hds" if half_dead_skip and tile_m >= 64 else "")
+        + (f"_xch{xcd_chunk}" if xcd_chunk else "")
+        + ("_b0l" if s1_b0_late else "")
+        + ("_ar3" if s1_a_ring3 else "")
+        + (f"_kp{karg_preload}" if karg_preload else "")
+        + ("_blnt" if b_lnt and b_nt else "")
     ).replace("-", "_")
 
     cshuffle_elem_bytes = 4 if need_quant else (4 if out_is_f32 else 2)
@@ -428,6 +479,13 @@ def compile_mixed_moe_gemm1_common(
         sh_val *= 2
     num_shuffle_steps_s1 = len(shuffle_dists_s1)
 
+    half_dead_body = (
+        bool(half_dead_skip)
+        and tile_m >= 64
+        and not heterogeneous_b
+        and k_wave == 1
+        and not is_splitk
+    )
     pipe_m_repeat = tile_m // 16
     pipe_k_unroll = tile_k_bytes // 128
     pipe_k_unroll_packed = pipe_k_unroll // pack_K
@@ -588,7 +646,23 @@ def compile_mixed_moe_gemm1_common(
                 numids_rsrc, fx.Int32(0), vec_width=1, dtype=T.i32
             )
 
-            if const_expr(xcd_swizzle > 0):
+            if const_expr(xcd_chunk > 0):
+                # Runs of xcd_chunk blocks (all their n tiles) per XCD, the runs
+                # dealt round-robin to the XCDs: no wait for num_valid before the
+                # expert id load. A bijection on the grid (the rest keeps its id).
+                grid_x = fx.Index(_grid_dim("x"))
+                grid_y = fx.Index(_grid_dim("y"))
+                lin = bx_persist * grid_x + by
+                cw = grid_x * xcd_chunk
+                sup = cw * 8
+                nfull = (grid_y * grid_x) // sup * sup
+                xq = lin % 8
+                inx = lin // 8
+                tl = (inx // cw) * sup + xq * cw + inx % cw
+                tl = (lin < nfull).select(tl, lin)
+                bx_persist = tl // grid_x
+                by = tl % grid_x
+            elif const_expr(xcd_swizzle > 0):
                 num_xcds = 8
                 # Use the launch dimensions, including the stage2 tail padding.
                 grid_x = fx.Index(_grid_dim("x"))
@@ -713,10 +787,14 @@ def compile_mixed_moe_gemm1_common(
             c_pm = fx.Index(PERSIST_M)
             # Per-iteration state, rebound by _persist_iter each pass so the
             # closures below see the current iteration's values.
-            bx = bx_m = bx_m_i32 = blk_valid = None
+            bx = bx_m = bx_m_i32 = blk_valid = upper_half_dead = None
             expert_i32 = expert_idx = exp_valid = is_shared_expert = None
 
-            def moe_gemm1_body(shared_b: bool = False):
+            def moe_gemm1_body(shared_b: bool = False, b_nt_body=None, m_live=0):
+                # b_nt_body: the weight-load cache bits of this body (None: b_nt).
+                # m_live > 0: rows of padding from 16-row group m_live on, whose A
+                # reads and MFMAs are skipped.
+                body_b_nt = b_nt if b_nt_body is None else b_nt_body
                 body_k_base_idx = k_base_idx
                 body_lds_x_pong = lds_x_pong
                 body_lds_x_ping = lds_x_ping
@@ -825,7 +903,12 @@ def compile_mixed_moe_gemm1_common(
                     t_valid = t_i32 < fx.Uint32(tokens_i32)
                     s_valid = s_i32 < fx.Uint32(topk_i32)
                     ts_valid = t_valid & s_valid
-                    t_safe = ts_valid.select(t_i32, fx.Uint32(0))
+                    if const_expr(a_pad_oob):
+                        # A padding row reads past the end of X: the buffer
+                        # returns zeros without a memory request.
+                        t_safe = ts_valid.select(t_i32, fx.Uint32(tokens_i32))
+                    else:
+                        t_safe = ts_valid.select(t_i32, fx.Uint32(0))
 
                     t_idx = fx.Index(t_safe)
                     x_row_base_div4.append(t_idx * c_k_div4)
@@ -942,7 +1025,7 @@ def compile_mixed_moe_gemm1_common(
                             vec_elems=vec_elems,
                             elem_bytes=b_elem_bytes,
                             offset_in_bytes=(b_elem_bytes == 1),
-                            cache_modifier=b_nt,
+                            cache_modifier=body_b_nt,
                         )
                         b_i64x2 = fx.Vector(b16).bitcast(i64_t)
                         return (
@@ -1240,6 +1323,9 @@ def compile_mixed_moe_gemm1_common(
                     for k_idx in range_constexpr(ku_limit):
                         col_base = col_offset_base + (k_idx * 128) // a_elem_vec_pack
                         for mi_idx in range_constexpr(m_repeat):
+                            if const_expr(m_live > 0 and mi_idx >= m_live):
+                                a_regs.append(None)
+                                continue
                             mi_val = mi_idx * 16
                             curr_row = row_a_lds + mi_val
                             a0, a1 = lds_load_packs_k64(curr_row, col_base, lds_buffer)
@@ -1387,6 +1473,10 @@ def compile_mixed_moe_gemm1_common(
                                             a_scale_val = fx.Vector(a_scale_i32)[0]
                                             for imxdl in range_constexpr(pack_M):
                                                 mi_idx = mi * pack_M + imxdl
+                                                if const_expr(
+                                                    m_live > 0 and mi_idx >= m_live
+                                                ):
+                                                    continue
                                                 a_reg_idx = k_idx * m_repeat + mi_idx
                                                 if const_expr(is_f8_a):
                                                     a0, a1, a2, a3 = a_tile_regs[
@@ -1493,6 +1583,8 @@ def compile_mixed_moe_gemm1_common(
                         a_scale_val = a_scale_vals[mi_p]
                         for imxdl in range_constexpr(pack_M):
                             mi_idx = mi_p * pack_M + imxdl
+                            if const_expr(m_live > 0 and mi_idx >= m_live):
+                                continue
                             a_reg = all_a_tiles[k_idx * m_repeat + mi_idx]
 
                             if const_expr(is_f8_a):
@@ -1534,6 +1626,8 @@ def compile_mixed_moe_gemm1_common(
                     prev_up_bs,
                     acc_gate,
                     acc_up,
+                    next_k_b=None,
+                    vmcnt_barrier=None,
                 ):
                     """One flatmm-style interleaved half-iteration (deep pipeline).
 
@@ -1547,27 +1641,41 @@ def compile_mixed_moe_gemm1_common(
                       Phase N+1..: remaining B VMEM -> 4 MFMA(prev)
                     """
                     abs_k = body_k_base_idx + next_k_load
-                    bk = abs_k // b_byte_div
+                    if const_expr(next_k_b is None):
+                        bk = abs_k // b_byte_div
+                    else:
+                        bk = (body_k_base_idx + next_k_b) // b_byte_div
                     sk = abs_k // (pack_K * 128)
                     k_off = sk * layout_b_scale.stride_k0
 
                     rocdl.sched_barrier(0)
                     if const_expr(heterogeneous_b and use_async_copy):
                         barrier(vmcnt=0)
-                    elif const_expr(use_async_copy):
+                    elif const_expr(use_async_copy and vmcnt_barrier is None):
                         # The last half's async copy into lds_read has landed once
                         # at most the loads issued after it are outstanding; the
                         # sched_barrier after the copy keeps them after it.
                         barrier(vmcnt=min(async_loads_after_copy, 63), lgkmcnt=0)
                     else:
-                        rocdl.s_waitcnt(body_vmcnt_before_barrier)
+                        rocdl.s_waitcnt(
+                            body_vmcnt_before_barrier
+                            if vmcnt_barrier is None
+                            else vmcnt_barrier
+                        )
                         barrier()
                     rocdl.sched_barrier(0)
 
                     abs_k_dma = body_k_base_idx + next_k_dma_py
-                    if const_expr(use_async_copy and next_k_dma_py < int(klen)):
+                    # In the A ring the DMA goes after the scale loads, so the
+                    # wait for those scales in the next half leaves it in flight.
+                    ring_dma = vmcnt_barrier is not None
+                    if const_expr(
+                        use_async_copy and next_k_dma_py < int(klen) and not ring_dma
+                    ):
                         prefetch_x_to_lds(abs_k_dma, lds_write)
-                    if const_expr(use_async_copy and not heterogeneous_b):
+                    if const_expr(
+                        use_async_copy and not heterogeneous_b and not ring_dma
+                    ):
                         rocdl.sched_barrier(0)
                     if const_expr(not use_async_copy):
                         x_regs = load_x_tile(abs_k_dma)
@@ -1643,9 +1751,17 @@ def compile_mixed_moe_gemm1_common(
                                     up_n_intra_list[b_ni],
                                 )
 
+                        if const_expr(
+                            ring_dma and _p == 0 and next_k_dma_py < int(klen)
+                        ):
+                            rocdl.sched_barrier(0)
+                            prefetch_x_to_lds(abs_k_dma, lds_write)
                         rocdl.sched_barrier(0)
                         for a_j in range_constexpr(len(pp_a_reads[_p])):
                             ak, ami = pp_a_reads[_p][a_j]
+                            if const_expr(m_live > 0 and ami >= m_live):
+                                a_all[(ak, ami)] = None
+                                continue
                             a_all[(ak, ami)] = load_a_subtile(
                                 ak,
                                 ami,
@@ -1803,15 +1919,25 @@ def compile_mixed_moe_gemm1_common(
                     store_x_tile_to_lds(x_regs_prime, body_lds_x_ping)
 
                 k0_b = body_k_base_idx // b_byte_div
-                gate_w0, up_w0 = load_b_tile(k0_b)
-                if const_expr(use_async_copy):
-                    rocdl.s_waitcnt(0)
-                gpu.barrier()
+                if const_expr(s1_b0_late and use_async_copy):
+                    # Only the A DMAs (older) must land before the barrier:
+                    # B tile 0 stays in flight past it.
+                    rocdl.sched_barrier(0)
+                    gate_w0, up_w0 = load_b_tile(k0_b)
+                    rocdl.sched_barrier(0)
+                    nb0 = (
+                        k_unroll
+                        * num_acc_n
+                        * (1 if (gate_up_interleave or mock_gate_only) else 2)
+                        * (2 if body_b_has_full_operand else 1)
+                    )
+                    barrier(vmcnt=min(nb0, 62), lgkmcnt=0)
+                else:
+                    gate_w0, up_w0 = load_b_tile(k0_b)
+                    if const_expr(use_async_copy):
+                        rocdl.s_waitcnt(0)
+                    gpu.barrier()
                 rocdl.sched_barrier(0)
-                a_tile_pong = prefetch_full_a_from_lds(body_lds_x_pong)
-
-                rocdl.sched_barrier(0)
-                rocdl.s_waitcnt(6)
 
                 num_k_tiles_py = int(klen) // int(tile_k)
                 odd_k_tiles = (num_k_tiles_py % 2) == 1
@@ -1819,13 +1945,94 @@ def compile_mixed_moe_gemm1_common(
                 k_main2_py = (num_k_tiles_py - tail_tiles) * int(tile_k)
                 if const_expr(k_main2_py < 0):
                     k_main2_py = 0
+                # B two K tiles ahead: the B loads of a tile are issued a whole
+                # half-iteration earlier than as served.
+                b_depth2 = (
+                    b_prefetch_depth >= 2
+                    and not odd_k_tiles
+                    and pad_ku_skip == 0
+                    and k_main2_py > 0
+                    and body_vmcnt_before_barrier <= 6
+                )
+                b_extra = int(tile_k) if b_depth2 else 0
+                # A ring of three LDS buffers (the third in the unused upper
+                # part of pong, which only the epilogue fills): tile j lives
+                # in buffer j % 3, so each A DMA has two halves to land.
+                n_dma_half = int(num_dma_loads) if use_async_copy else 0
+                ring_vmcnt = 2 * body_vmcnt_before_barrier + n_dma_half
+                a_ring3 = (
+                    s1_a_ring3
+                    and use_async_copy
+                    and b_depth2
+                    and k_wave == 1
+                    and not split_lds_out
+                    and 2 * single_x_bytes <= pong_buffer_bytes
+                    and num_k_tiles_py >= 4
+                    and num_k_tiles_py % 3 == 2
+                    and ring_vmcnt <= 15
+                )
+                if const_expr(a_ring3):
+                    body_lds_x_hi = body_lds_x_pong + fx.Int64(single_x_bytes)
+                    ring_bufs = [body_lds_x_pong, body_lds_x_ping, body_lds_x_hi]
+                    rocdl.sched_barrier(0)
+                    prefetch_x_to_lds(body_k_base_idx + 2 * tile_k, body_lds_x_hi)
+                    rocdl.sched_barrier(0)
+                if const_expr(b_depth2):
+                    gate_w_nx, up_w_nx = load_b_tile(
+                        (body_k_base_idx + tile_k) // b_byte_div
+                    )
+                    rocdl.sched_barrier(0)
+
+                a_tile_pong = prefetch_full_a_from_lds(body_lds_x_pong)
+
+                rocdl.sched_barrier(0)
+                if const_expr(a_ring3):
+                    rocdl.s_waitcnt(6 + n_dma_half)
+                else:
+                    rocdl.s_waitcnt(6)
 
                 gate_w_pong = gate_w0
                 up_w_pong = up_w0
 
                 rocdl.sched_barrier(0)
 
-                if const_expr(k_main2_py > 0):
+                if const_expr(a_ring3):
+                    # Half t: MFMAs on tile t (registers), ds_read tile t+1
+                    # from buffer (t+1) % 3, DMA tile t+3 into buffer t % 3
+                    # (read into registers in half t-1). The barrier needs
+                    # only DMA(t+1), issued in half t-2.
+                    for t_h in range_constexpr(k_main2_py // int(tile_k)):
+                        k_h = t_h * int(tile_k)
+                        (
+                            a_n,
+                            gw_r,
+                            uw_r,
+                            as_n,
+                            gbs_n,
+                            ubs_n,
+                            acc_gate,
+                            acc_up,
+                        ) = interleaved_half(
+                            ring_bufs[(t_h + 1) % 3],
+                            ring_bufs[t_h % 3],
+                            k_h + 3 * int(tile_k),
+                            k_h + int(tile_k),
+                            a_tile_pong,
+                            gate_w_pong,
+                            up_w_pong,
+                            a_scale_pong,
+                            gate_bs_pong,
+                            up_bs_pong,
+                            acc_gate,
+                            acc_up,
+                            next_k_b=k_h + 2 * int(tile_k),
+                            vmcnt_barrier=ring_vmcnt,
+                        )
+                        a_tile_pong = a_n
+                        gate_w_pong, up_w_pong = gate_w_nx, up_w_nx
+                        gate_w_nx, up_w_nx = gw_r, uw_r
+                        a_scale_pong, gate_bs_pong, up_bs_pong = as_n, gbs_n, ubs_n
+                elif const_expr(k_main2_py > 0):
                     for k_iv_py in range_constexpr(0, k_main2_py, tile_k * 2):
                         next_k_load_1 = k_iv_py + tile_k
                         next_k_load_2 = k_iv_py + tile_k * 2
@@ -1834,8 +2041,8 @@ def compile_mixed_moe_gemm1_common(
 
                         (
                             a_tile_ping,
-                            gate_w_ping,
-                            up_w_ping,
+                            gw_r1,
+                            uw_r1,
                             a_scale_ping,
                             gate_bs_ping,
                             up_bs_ping,
@@ -1854,12 +2061,17 @@ def compile_mixed_moe_gemm1_common(
                             up_bs_pong,
                             acc_gate,
                             acc_up,
+                            next_k_b=next_k_load_1 + b_extra,
                         )
+                        if const_expr(b_depth2):
+                            gate_w_ping, up_w_ping = gate_w_nx, up_w_nx
+                        else:
+                            gate_w_ping, up_w_ping = gw_r1, uw_r1
 
                         (
                             a_tile_pong,
-                            gate_w_pong,
-                            up_w_pong,
+                            gw_r2,
+                            uw_r2,
                             a_scale_pong,
                             gate_bs_pong,
                             up_bs_pong,
@@ -1878,7 +2090,13 @@ def compile_mixed_moe_gemm1_common(
                             up_bs_ping,
                             acc_gate,
                             acc_up,
+                            next_k_b=next_k_load_2 + b_extra,
                         )
+                        if const_expr(b_depth2):
+                            gate_w_pong, up_w_pong = gw_r1, uw_r1
+                            gate_w_nx, up_w_nx = gw_r2, uw_r2
+                        else:
+                            gate_w_pong, up_w_pong = gw_r2, uw_r2
 
                 if const_expr(odd_k_tiles):
                     acc_gate, acc_up, epilogue_pf = compute_tile(
@@ -1897,7 +2115,10 @@ def compile_mixed_moe_gemm1_common(
                     k_tail_rel = klen - tile_k
                     k_tail1 = body_k_base_idx + k_tail_rel
                     x_regs_ping = []
-                    if const_expr(use_async_copy):
+                    if const_expr(a_ring3):
+                        # The last tile went to buffer 1 (ping) in the ring.
+                        pass
+                    elif const_expr(use_async_copy):
                         prefetch_x_to_lds(k_tail1, body_lds_x_ping)
                     else:
                         x_regs_ping = load_x_tile(k_tail1)
@@ -1915,7 +2136,10 @@ def compile_mixed_moe_gemm1_common(
                             ku_packed_limit=tail_ku_packed,
                         )
                     else:
-                        gate_w_ping, up_w_ping = load_b_tile(k_tail1 // b_byte_div)
+                        if const_expr(b_depth2):
+                            gate_w_ping, up_w_ping = gate_w_nx, up_w_nx
+                        else:
+                            gate_w_ping, up_w_ping = load_b_tile(k_tail1 // b_byte_div)
                         (
                             a_scale_ping,
                             gate_bs_ping,
@@ -2708,6 +2932,23 @@ def compile_mixed_moe_gemm1_common(
                         lds_out_split=lds_out_B,
                     )
 
+            def _lnt_body(m_live=0):
+                # trace-time: the body, with nt weight loads only on the last block
+                # of an expert when b_lnt is set
+                if b_lnt and b_nt:
+                    is_last_b = blk_last
+
+                    @flyc.jit
+                    def _sel():
+                        if is_last_b:
+                            moe_gemm1_body(m_live=m_live)
+                        else:
+                            moe_gemm1_body(b_nt_body=0, m_live=m_live)
+
+                    _sel()
+                else:
+                    moe_gemm1_body(m_live=m_live)
+
             @flyc.jit
             def _gemm1_dispatch():
                 if blk_valid and exp_valid:
@@ -2716,12 +2957,24 @@ def compile_mixed_moe_gemm1_common(
                             moe_gemm1_body(shared_b=True)
                         else:
                             moe_gemm1_body(shared_b=False)
+                    elif const_expr(half_dead_body):
+                        if upper_half_dead:
+                            _lnt_body(m_live=tile_m // 32)
+                        else:
+                            _lnt_body()
+                    elif const_expr(b_lnt and b_nt):
+                        # nt weight loads only on the last block of an expert: the
+                        # blocks before it leave the weights in L2 for the next one
+                        _lnt_body()
                     else:
                         moe_gemm1_body()
 
+            blk_last = None
+
             def _persist_iter(mi_p):
-                nonlocal bx, bx_m, bx_m_i32, blk_valid
+                nonlocal bx, bx_m, bx_m_i32, blk_valid, upper_half_dead
                 nonlocal expert_i32, expert_idx, exp_valid, is_shared_expert
+                nonlocal blk_last
                 bx = bx_persist * c_pm + mi_p
                 bx_m = bx * sort_block_m
                 bx_m_i32 = fx.Int32(bx_m)
@@ -2731,6 +2984,27 @@ def compile_mixed_moe_gemm1_common(
                 )
                 expert_idx = fx.Index(expert_i32)
                 exp_valid = fx.Uint32(expert_i32) < fx.Uint32(experts)
+                if const_expr(b_lnt and b_nt):
+                    nxt_i32 = buffer_ops.buffer_load(
+                        expert_rsrc, bx + fx.Index(1), vec_width=1, dtype=T.i32
+                    )
+                    lst_i = (fx.Int32(nxt_i32) != fx.Int32(expert_i32)).select(
+                        fx.Int32(1), fx.Int32(0)
+                    )
+                    blk_last = fx.Int32(
+                        rocdl.readfirstlane(T.i32, _to_raw(lst_i))
+                    ) != fx.Int32(0)
+                if const_expr(half_dead_body):
+                    # Padding comes last in a block: the upper half is all padding
+                    # when its first row is padding.
+                    mid_raw = buffer_ops.buffer_load(
+                        sorted_rsrc,
+                        bx_m + fx.Index(sort_block_m // 2),
+                        vec_width=1,
+                        dtype=T.i32,
+                    )
+                    mid_tok = fx.Uint32(mid_raw) & fx.Uint32(0xFFFFFF)
+                    upper_half_dead = mid_tok >= fx.Uint32(fx.Int32(tokens_in))
                 if const_expr(heterogeneous_b):
                     is_shared_expert = fx.Int32(expert_i32) == fx.Int32(
                         shared_expert_id
@@ -2798,6 +3072,101 @@ def compile_mixed_moe_gemm1_common(
                 i32_n_in,
                 i32_k_in,
                 i32_size_expert_ids_in,
+                f32_situ_beta,
+                f32_situ_beta_rcp,
+                f32_situ_linear_beta,
+                f32_situ_linear_beta_rcp,
+                f32_swiglu_limit,
+            )
+
+    elif karg_preload:
+        # the arguments of the head first, so that the preloaded SGPRs hold them
+        @flyc.kernel(name=module_name, known_block_size=[total_threads, 1, 1])
+        def moe_gemm1_kp(
+            arg_num_valid_ids: fx.Pointer,
+            i32_tokens_in: fx.Int32,
+            i32_n_in: fx.Int32,
+            i32_k_in: fx.Int32,
+            i32_size_expert_ids_in: fx.Int32,
+            arg_expert_ids: fx.Pointer,
+            arg_sorted_token_ids: fx.Pointer,
+            arg_x: fx.Pointer,
+            arg_scale_x: fx.Pointer,
+            arg_w: fx.Pointer,
+            arg_scale_w: fx.Pointer,
+            arg_out: fx.Pointer,
+            arg_sorted_weights: fx.Pointer,
+            arg_bias: fx.Pointer,
+            arg_out_scale_sorted: fx.Pointer,
+            f32_situ_beta: fx.Float32,
+            f32_situ_beta_rcp: fx.Float32,
+            f32_situ_linear_beta: fx.Float32,
+            f32_situ_linear_beta_rcp: fx.Float32,
+            f32_swiglu_limit: fx.Float32,
+        ):
+            _emit_moe_gemm1(
+                arg_out,
+                arg_x,
+                arg_w,
+                arg_scale_x,
+                arg_scale_w,
+                arg_w,
+                arg_scale_w,
+                arg_sorted_token_ids,
+                arg_expert_ids,
+                arg_sorted_weights,
+                arg_num_valid_ids,
+                arg_bias,
+                arg_out_scale_sorted,
+                i32_tokens_in,
+                i32_n_in,
+                i32_k_in,
+                i32_size_expert_ids_in,
+                f32_situ_beta,
+                f32_situ_beta_rcp,
+                f32_situ_linear_beta,
+                f32_situ_linear_beta_rcp,
+                f32_swiglu_limit,
+            )
+
+        def moe_gemm1(
+            arg_out,
+            arg_x,
+            arg_w,
+            arg_scale_x,
+            arg_scale_w,
+            arg_sorted_token_ids,
+            arg_expert_ids,
+            arg_sorted_weights,
+            arg_num_valid_ids,
+            arg_bias,
+            arg_out_scale_sorted,
+            i32_tokens_in,
+            i32_n_in,
+            i32_k_in,
+            i32_size_expert_ids_in,
+            f32_situ_beta,
+            f32_situ_beta_rcp,
+            f32_situ_linear_beta,
+            f32_situ_linear_beta_rcp,
+            f32_swiglu_limit,
+        ):
+            return moe_gemm1_kp(
+                arg_num_valid_ids,
+                i32_tokens_in,
+                i32_n_in,
+                i32_k_in,
+                i32_size_expert_ids_in,
+                arg_expert_ids,
+                arg_sorted_token_ids,
+                arg_x,
+                arg_scale_x,
+                arg_w,
+                arg_scale_w,
+                arg_out,
+                arg_sorted_weights,
+                arg_bias,
+                arg_out_scale_sorted,
                 f32_situ_beta,
                 f32_situ_beta_rcp,
                 f32_situ_linear_beta,
@@ -3097,6 +3466,10 @@ def compile_mixed_moe_gemm1_common(
         "kwargs": _fused_s12_kwargs,
         "lds_bytes": pong_field_bytes + ping_field_bytes,
     }
+    if karg_preload:
+        launch_mixed_moe_gemm1.compile_hints.setdefault("llvm_options", {})[
+            "amdgpu-kernarg-preload-count"
+        ] = int(karg_preload)
     return launch_mixed_moe_gemm1
 
 
