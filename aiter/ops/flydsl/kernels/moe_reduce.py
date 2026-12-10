@@ -27,6 +27,7 @@ from flydsl.expr.typing import T
 
 from aiter.ops.flydsl.aot_launch import aot_factory
 
+from . import buffer_ops
 from .kernels_common import ceildiv
 from .mxfp4_gemm_common import (
     FP8OUT_PITCH_ALIGN,
@@ -60,6 +61,7 @@ def _moe_reduction_body(
     fp8_row_stride: fx.Constexpr[int],
     NTHREADS: fx.Constexpr[int],
     streaming_loads: fx.Constexpr[bool],
+    sc_buf: fx.Constexpr[bool],
 ):
     # One tiled-copy reduce for every dtype. Dense (f16/bf16/f32) loads V elems
     # and extends to f32; fp8 route-out loads 8 fp8 bytes + their e8m0 microscale
@@ -195,9 +197,29 @@ def _moe_reduction_body(
                 fx.Int32(tile) * fx.Int32(TILE) + fx.Int32(tid) * fx.Int32(V)
             ) // fx.Int32(scale_blk)
             scales = []
-            for k in range_constexpr(topk):
-                e8m0 = fx.Uint32(fx.Uint8(sc_ptr[sc_col + fx.Int32(k * row_stride)]))
-                scales.append((e8m0 << 23).bitcast(fx.Float32))
+            if const_expr(sc_buf):
+                # byte buffer loads on the row's resource: one voffset, the route in
+                # soffset, no 64-bit address math
+                sc_rsrc = buffer_ops.create_buffer_resource_from_addr(
+                    xbase.ir_value(), num_records_bytes=x_row_bytes
+                )
+                sc_off = sc_col + fx.Int32(model_dim // pack)
+                for k in range_constexpr(topk):
+                    raw = buffer_ops.buffer_load(
+                        sc_rsrc,
+                        sc_off,
+                        vec_width=1,
+                        dtype=fx.Int8,
+                        soffset_bytes=fx.Int32(k * row_stride),
+                    )
+                    e8m0 = fx.Uint32(fx.Uint8(fx.Int8(raw)))
+                    scales.append((e8m0 << 23).bitcast(fx.Float32))
+            else:
+                for k in range_constexpr(topk):
+                    e8m0 = fx.Uint32(
+                        fx.Uint8(sc_ptr[sc_col + fx.Int32(k * row_stride)])
+                    )
+                    scales.append((e8m0 << 23).bitcast(fx.Float32))
 
         acc = fx.full(V, 0.0, fx.Float32)
         for k in range_constexpr(topk):
@@ -260,6 +282,9 @@ def compile_moe_reduction(
     scale_blk: int | None = None,
     pitch_align: int | None = None,
     streaming_loads: bool = False,
+    block_threads: int = 0,
+    karg_preload: int = 0,
+    sc_buf: bool = False,
 ):
     """Compile the topk-reduce launcher for one Constexpr set (cached per shape).
 
@@ -268,13 +293,20 @@ def compile_moe_reduction(
     launcher is a distinct object per shape, so the shim's per-exe ``_cf`` cache
     stays correct. streaming_loads opts into nontemporal contribution loads
     for buffers consumed once; the default retains the existing cache policy.
+
+    Each of the following adds a tag to the kernel name when set: block_threads
+    (threads per workgroup instead of the smallest power of two from 256 that
+    covers a row; the name has _b<threads> either way), karg_preload (the first
+    karg_preload dwords of the arguments preloaded into SGPRs, _kp<n>) and sc_buf
+    (fp8 rows: the e8m0 scales read by buffer loads with the route in soffset
+    instead of global loads, _sb).
     """
     V = (
         FP8_VEC
         if dtype_str in ("fp8", "fp4")
         else 128 // (32 if dtype_str == "f32" else 16)
     )
-    block = _pick_reduce_block(model_dim, V)
+    block = int(block_threads) if block_threads else _pick_reduce_block(model_dim, V)
     gy = ceildiv(model_dim, block * V)
     out_tag = out_dtype_str or dtype_str
     if dtype_str == "fp8":
@@ -300,6 +332,10 @@ def compile_moe_reduction(
 
     if streaming_loads:
         kernel_name += "_nt"
+    if karg_preload:
+        kernel_name += f"_kp{int(karg_preload)}"
+    if sc_buf:
+        kernel_name += "_sb"
 
     @flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
     def reduction_kernel(
@@ -329,6 +365,7 @@ def compile_moe_reduction(
             fp8_row_stride,
             block,
             streaming_loads,
+            sc_buf,
         )
 
     @flyc.jit
@@ -352,4 +389,8 @@ def compile_moe_reduction(
             grid=(fx.Int64(i32_m_tokens), gy, 1), block=(block, 1, 1), stream=stream
         )
 
+    if karg_preload:
+        launch.compile_hints.setdefault("llvm_options", {})[
+            "amdgpu-kernarg-preload-count"
+        ] = int(karg_preload)
     return launch
