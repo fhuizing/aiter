@@ -5652,7 +5652,6 @@ def compile_gemm2_a4w4_port(
                 ynb = loc - xq * fx.Int32(n_units)
                 ymb = xq * fx.Int32(8) + xcd
                 e_early = None
-                live_ok = None
                 if const_expr(early_path):
                     # the expert id and the half-skip row load together with the block
                     # count (clamped into the arrays), not after its test
