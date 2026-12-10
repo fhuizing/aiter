@@ -6,7 +6,7 @@ the verify steps of DSpark.
 
 The kernels are those of mixed_moe_gemm_2stage_common.py (stage 1), moe_fused_s12.py (stage 1
 and stage 2 in one launch, up to 512 rows), mxmoe_dispatcher.py (stage 2) and moe_reduce.py
-(reduction), with the changes that ATTLAS searches selected. Stage 2 stores a route row
+(reduction), as of aiter main 07e6e264d, with the changes below. Stage 2 stores a route row
 as bf16, or as MXFP8 with AITER_FLYDSL_STAGE2_FP8=1 (5,120 FP8 values and 160 e8m0
 scales, the route weight applied by the reduction); both are taken.
 
@@ -24,18 +24,26 @@ scales, the route weight applied by the reduction); both are taken.
   half is padding skips that half;
 - reduction: workgroups of 640 threads; with bf16 route rows, loads and stores with the
   nt bit.
+- cache policy, by row-count range (part 5, the _BY_CASE values; _case names the range
+  of a call): up to 512 rows, nt loads of the stage-2 weights and weight scales in the
+  one-launch kernel and a stage-2 tile order that keeps the blocks of an expert on one
+  XCD; from 513 to 1,536 rows, nt stage-2 weight loads on the last block of an expert,
+  kernel arguments preloaded, and from 1,025 rows an XCD chunk in stage 1. Above 1,536
+  rows none of these is on: they gain nothing there.
 
 Each change is an argument of a builder that defaults to what the file it comes from does;
 part 5 chooses them. The output has the bits of the kernels this file replaces on every
 case checked (op_tests/flydsl_tests/test_moe_dsv41_verify.py).
 
 Limits: one stream per device (the one-launch kernel has one workspace per device, as
-moe_fused_s12); a matching stage-1 launch is held until the reduction launch of its call.
+moe_fused_s12). A matching stage-1 launch is held until the reduction launch of its call,
+and only inside a fused_moe_2stages call: a call that raises drops what it held.
 
 Use: AITER_MOE_DSV41_VERIFY=1 in the environment, or `with moe_dsv41_verify.enabled():`.
 A fused_moe call whose stage-1, stage-2 and reduction launches are the builds that
 aiter/configs/model_configs/dsv41_e385_verify_xcd_tuned_fmoe.csv gives this shape is then
-launched by moe(plan) of this file. Every other call is launched as before.
+launched by moe(plan) of this file, with the stage-1 FP8 rule of the served build
+(AITER_MOE_S1_FP8_EXACT set or not). Every other call is launched as before.
 """
 
 import os
@@ -823,11 +831,13 @@ def compile_mixed_moe_gemm1_common(
                 body_lds_x_ping = lds_x_ping
                 body_b_has_full_operand = is_f8_b or shared_b
                 body_b_load_mult = 2 if body_b_has_full_operand else 1
-                # Leave only the previous half's B loads in flight. B loads are
-                # issued in phases >= 1, behind sched_barrier(0), so they are
-                # always younger than the A LDS-DMA. The scale loads share the
-                # DMA's scheduling region and LLVM may place them between the
-                # A DMAs, so counting them in vmcnt can leave a DMA in flight.
+                # The half-step wait without the async copy (with it, see
+                # async_loads_after_copy). Leave only the previous half's B loads
+                # in flight. B loads are issued in phases >= 1, behind
+                # sched_barrier(0), so they are always younger than the A loads.
+                # The scale loads share the A loads' scheduling region and LLVM
+                # may place them among the A loads, so counting them in vmcnt can
+                # leave an A load in flight.
                 body_vmcnt_before_barrier = tile_n // 32 * gui_ratio * body_b_load_mult
                 expert_off_idx = expert_idx * (2 * inter_dim)
                 if const_expr(shared_b):
@@ -1547,6 +1557,18 @@ def compile_mixed_moe_gemm1_common(
                         return (a0, a1)
 
                 single_b_pipe = mock_gate_only or gate_up_interleave
+                # Must equal the VMEM loads interleaved_half issues after its async
+                # A copy (A and B scales, then one load per B cell): a larger count
+                # lets its barrier pass with the copy still in flight.
+                async_loads_after_copy = (
+                    sum(pp_has_scale)
+                    * k_unroll_packed
+                    * (
+                        (0 if a_scale_one else m_repeat_packed)
+                        + num_acc_n_packed * (1 if single_b_pipe else 2)
+                    )
+                    + sum(len(loads) for loads in pp_b_loads) * b_cells_per_ku
+                )
 
                 def compute_bmajor_mfma_phase(
                     all_a_tiles,
@@ -1664,6 +1686,11 @@ def compile_mixed_moe_gemm1_common(
                     rocdl.sched_barrier(0)
                     if const_expr(heterogeneous_b and use_async_copy):
                         barrier(vmcnt=0)
+                    elif const_expr(use_async_copy and vmcnt_barrier is None):
+                        # The last half's async copy into lds_read has landed once
+                        # at most the loads issued after it are outstanding; the
+                        # sched_barrier after the copy keeps them after it.
+                        barrier(vmcnt=min(async_loads_after_copy, 63), lgkmcnt=0)
                     else:
                         rocdl.s_waitcnt(
                             body_vmcnt_before_barrier
@@ -1678,9 +1705,13 @@ def compile_mixed_moe_gemm1_common(
                     # wait for those scales in the next half leaves it in flight.
                     ring_dma = vmcnt_barrier is not None
                     if const_expr(
-                        use_async_copy and next_k_dma_py < int(k_dim) and not ring_dma
+                        use_async_copy and next_k_dma_py < int(klen) and not ring_dma
                     ):
                         prefetch_x_to_lds(abs_k_dma, lds_write)
+                    if const_expr(
+                        use_async_copy and not heterogeneous_b and not ring_dma
+                    ):
+                        rocdl.sched_barrier(0)
                     if const_expr(not use_async_copy):
                         x_regs = load_x_tile(abs_k_dma)
 
@@ -1756,7 +1787,7 @@ def compile_mixed_moe_gemm1_common(
                                 )
 
                         if const_expr(
-                            ring_dma and _p == 0 and next_k_dma_py < int(k_dim)
+                            ring_dma and _p == 0 and next_k_dma_py < int(klen)
                         ):
                             rocdl.sched_barrier(0)
                             prefetch_x_to_lds(abs_k_dma, lds_write)
@@ -5038,6 +5069,7 @@ def compile_gemm2_a4w4_port(
     g2_lastnt=None,
     g2_early_eid=None,
     g2_llvm=0,
+    g2_greedy=None,
 ):
     """Compile gemm2 a4w4 down-proj; epilog 'atomic' (weighted atomic-fadd) or 'reduce' (store into out[token_id*topk+slot]). INTER_MAX must equal the runtime inter_dim (unrolled K-loop); SBM None -> SBM==BM byte-identical.
     K_VALID < INTER_MAX: K columns from K_VALID on are zero padding the kernel neither reads nor needs finite.
@@ -5266,6 +5298,8 @@ def compile_gemm2_a4w4_port(
         tag = f"{tag}_wpe{g2_wpe}"
     if g2_llvm:
         tag = f"{tag}_ll{int(g2_llvm)}"
+    if g2_greedy is not None and not g2_greedy:
+        tag = f"{tag}_ngr"
     if g2_astages is not None:
         tag = f"{tag}_ares"
     if g2_bdepth is not None:
@@ -5816,6 +5850,10 @@ def compile_gemm2_a4w4_port(
         )
         if BM == 16:
             launch_gemm2.compile_hints["llvm_options"] = {"enable-post-misched": False}
+        if is_f8:
+            launch_gemm2.compile_hints.setdefault("llvm_options", {})[
+                "greedy-reverse-local-assignment"
+            ] = True
         return launch_gemm2
 
     @flyc.kernel(name=name, known_block_size=[256, 1, 1])
@@ -5929,6 +5967,11 @@ def compile_gemm2_a4w4_port(
                     )
         launcher.launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
 
+    if is_f8 and (g2_greedy is None or g2_greedy):
+        # a8w4 stage 2: reverse local assignment (see mxfp4_gemm1.py), new LLVM only.
+        launch_gemm2.compile_hints.setdefault("llvm_options", {})[
+            "greedy-reverse-local-assignment"
+        ] = True
     if g2_llvm and (int(g2_llvm) & 1):
         launch_gemm2.compile_hints.setdefault("llvm_options", {})[
             "greedy-reverse-local-assignment"
@@ -6431,6 +6474,10 @@ S2_HALF_SKIP_BY_CASE = {}
 S2_LLVM = 0
 S2_LLVM_VALUES = [0, 1, 2, 3]
 S2_LLVM_BY_CASE = {"768xhot": 2, "1536xhot": 2}
+# Stage 2: the LLVM option greedy-reverse-local-assignment, which aiter sets for a8w4 (9: as aiter, 0: off)
+S2_GREEDY = 9
+S2_GREEDY_VALUES = [0, 9]
+S2_GREEDY_BY_CASE = {"prev": 0}
 # Stage 1 (two-launch path): kernel arguments preloaded into SGPRs (count, 0 off)
 S1_KARG_PRELOAD = 0
 S1_KARG_PRELOAD_VALUES = [0, 16]
@@ -6728,6 +6775,8 @@ def _moe_full(plan):
                 4: "latew",
                 5: "perm",
             }[fast_epi]
+        if _choice(S2_GREEDY, S2_GREEDY_BY_CASE, plan.case) == 0:
+            config["g2_greedy"] = False
         s2_llvm = _choice(S2_LLVM, S2_LLVM_BY_CASE, plan.case)
         if s2_llvm:
             config["g2_llvm"] = s2_llvm
@@ -6838,13 +6887,14 @@ def moe(plan):
 # Part 6: use by a served fused_moe call
 # ---------------------------------------------------------------------------
 import contextlib
-import sys
+import importlib
 import threading
 import types
 
 import torch
 
 import aiter.ops.flydsl.moe_kernels as _mk
+from aiter import logger as _logger
 from aiter.ops.flydsl.kernels import mixed_moe_gemm_2stage_common as _common
 from aiter.ops.flydsl.kernels import moe_reduce as _moe_reduce
 from aiter.ops.flydsl.kernels import mxmoe_dispatcher as _mxd
@@ -6883,6 +6933,7 @@ _REDUCE_KWARGS = {
 _tls = threading.local()
 _workspaces = {}
 _before = None
+_scope_before = None
 _announced = set()
 
 
@@ -6892,8 +6943,8 @@ def _bucket(rows):
 
 def _case(rows):
     """The key of the _BY_CASE values of part 5 for a call: the row count at which the
-    values of its range were searched, and "prev" above 1,536 rows, where the values
-    before that search stay (it gained nothing there)."""
+    values of its range were measured, and "prev" above 1,536 rows, where the values
+    before that measurement stay (it gained nothing there)."""
     if rows <= 512:
         return "384xhot"
     if rows <= 1024:
@@ -6989,14 +7040,14 @@ def _count(key, what=None):
     setattr(_tls, key, getattr(_tls, key, 0) + 1)
     if what is not None and what not in _announced:
         _announced.add(what)
-        print(f"[moe_dsv41_verify] {key}: {what}", file=sys.stderr, flush=True)
+        _logger.info("[moe_dsv41_verify] %s: %s", key, what)
 
 
 def _flush():
     """Make the held launches as they were asked for."""
     held = getattr(_tls, "held", None)
     _tls.held = None
-    for kind, launcher, args in held or ():
+    for kind, launcher, args, *_ in held or ():
         if kind == "s1":
             _before[0](launcher, args)
         else:
@@ -7024,9 +7075,22 @@ def _stage1_bucket(exe):
         # a stage-2 launcher of the bf16-output path is in the table too, without "kwargs"
         kwargs = (built or {}).get("kwargs")
         kwargs = dict(kwargs) if kwargs is not None else None
-        _stage1_of[key] = next(
-            (b for b in (512, 1024, 2048) if kwargs == _served_stage1_kwargs(b)), None
+        # the FP8 rule of the served build (AITER_MOE_S1_FP8_EXACT) is taken over
+        exact = bool(kwargs.pop("fp8_exact", False)) if kwargs is not None else False
+        bucket = next(
+            (
+                b
+                for b in (512, 1024, 2048)
+                if kwargs
+                == {
+                    k: v
+                    for k, v in _served_stage1_kwargs(b).items()
+                    if k != "fp8_exact"
+                }
+            ),
+            None,
         )
+        _stage1_of[key] = (bucket, exact)
     return _stage1_of[key]
 
 
@@ -7094,15 +7158,16 @@ def _mk_hook(exe, args):
     """
     held = getattr(_tls, "held", None)
     if held is None:
-        bucket = _stage1_bucket(exe)
-        if bucket is not None:
+        bucket, exact = _stage1_bucket(exe)
+        # only inside a fused_moe_2stages call (_call_scope), which ends every hold
+        if bucket is not None and getattr(_tls, "depth", 0) > 0:
             rows = args[11]
             if (
                 256 < rows <= 2048
                 and _bucket(rows) == bucket
                 and _workspace() is not None
             ):
-                _tls.held = [("s1", exe, args)]
+                _tls.held = [("s1", exe, args, exact)]
                 return None
         return _before[0](exe, args)
     if len(held) == 2:
@@ -7114,15 +7179,15 @@ def _mk_hook(exe, args):
         rows = held[0][2][11]
         if exe is _reduce_exes[rows_format] and args[5] == rows:
             _tls.held = None
-            bucket = _bucket(rows)
-            if (bucket, rows_format) not in _plans:
-                _plans[bucket, rows_format] = (
-                    _served_stage1_kwargs(rows),
+            bucket, exact = _bucket(rows), held[0][3]
+            if (bucket, rows_format, exact) not in _plans:
+                _plans[bucket, rows_format, exact] = (
+                    {**_served_stage1_kwargs(rows), "fp8_exact": exact},
                     _served_stage2_config(rows, rows_format),
                 )
-            s1_kwargs, s2_config = _plans[bucket, rows_format]
+            s1_kwargs, s2_config = _plans[bucket, rows_format, exact]
             s1_args, s2_args, workspace = held[0][2], held[1][2], _workspace()[1]
-            launches = _launches.get((rows, rows_format))
+            launches = _launches.get((rows, rows_format, exact))
             if launches:
                 for launcher, which in launches:
                     if which == "s1":
@@ -7153,7 +7218,7 @@ def _mk_hook(exe, args):
                 workspace=workspace,
             )
             if launches is None:
-                _launches[rows, rows_format] = _first_call(plan)
+                _launches[rows, rows_format, exact] = _first_call(plan)
             else:
                 moe(plan)
             _count("launched", f"{bucket} {rows_format}")
@@ -7175,26 +7240,53 @@ def _mxd_hook(launch, *args, **kwargs):
     return _before[1](launch, *args, **kwargs)
 
 
+def _call_scope(*args, **kwargs):
+    """aiter.fused_moe.fused_moe_2stages: launches are held inside one call only. A held
+    launch has the addresses of that call's buffers, so it must not outlive the call: when
+    the call raises, what it held is dropped, and a call never sees the hold of another.
+    """
+    depth = getattr(_tls, "depth", 0)
+    if depth == 0:
+        _tls.held = None
+    _tls.depth = depth + 1
+    try:
+        result = _scope_before(*args, **kwargs)
+    except BaseException:
+        _tls.held = None
+        raise
+    finally:
+        _tls.depth = depth
+    if depth == 0:
+        _flush()
+    return result
+
+
 def install():
     """Use the kernels of this file for every matching fused_moe call of the process."""
-    global _before
+    global _before, _scope_before
     if _mk._run_compiled is _mk_hook:
         return
+    # by its full name: the package aiter may export a function called fused_moe
+    fused_moe = importlib.import_module("aiter.fused_moe")
     _before = (_mk._run_compiled, _mxd.run_compiled)
     _mk._run_compiled, _mxd.run_compiled = _mk_hook, _mxd_hook
+    _scope_before = fused_moe.fused_moe_2stages
+    fused_moe.fused_moe_2stages = _call_scope
     if torch.cuda.is_available() and torch.cuda.is_initialized():
         _workspace()
     if "installed" not in _announced:
         _announced.add("installed")
-        print("[moe_dsv41_verify] installed", file=sys.stderr, flush=True)
+        _logger.info("[moe_dsv41_verify] installed")
 
 
 def uninstall():
-    global _before
+    global _before, _scope_before
     if _mk._run_compiled is _mk_hook:
+        fused_moe = importlib.import_module("aiter.fused_moe")
         _flush()
         _mk._run_compiled, _mxd.run_compiled = _before
-        _before = None
+        fused_moe.fused_moe_2stages = _scope_before
+        _before = _scope_before = None
 
 
 @contextlib.contextmanager
@@ -7210,7 +7302,10 @@ def enabled():
 
 
 def stats():
-    return {key: getattr(_tls, key, 0) for key in ("launched", "passed_on")}
+    """Calls launched by this file and calls passed on after a hold, in this thread, and
+    whether a launch is held now (between two calls: never)."""
+    counts = {key: getattr(_tls, key, 0) for key in ("launched", "passed_on")}
+    return {**counts, "holding": getattr(_tls, "held", None) is not None}
 
 
 def workspace_clean():
