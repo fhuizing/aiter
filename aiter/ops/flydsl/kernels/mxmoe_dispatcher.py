@@ -9,6 +9,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int8, T
+from flydsl.expr.typing import as_ir_value as _raw
 
 from aiter.jit.utils.chip_info import get_cu_num
 from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
@@ -16,6 +17,7 @@ from aiter.ops.flydsl.aot_launch import bind_aot
 
 from .mxfp4_gemm_common import _udiv
 from .mxmoe_gemm_v2 import (
+    gemm2_body_a_resident,
     gemm2_body_v2,
     global_typed_ptr,
     issue_a_load_lds_dt,
@@ -146,9 +148,47 @@ def compile_gemm2_a4w4_port(
     _output_n_range=None,
     use_valid_token_count=False,
     g2_scatter_lds_pairs=False,
+    K_VALID=None,
+    g2_a_resident=0,
+    g2_apad=False,
+    g2_hskip=False,
+    g2_early_eid=False,
+    g2_lastnt=0,
+    g2_greedy=True,
+    g2_karg_preload=0,
 ):
-    """Compile gemm2 a4w4 down-proj; epilog 'atomic' (weighted atomic-fadd) or 'reduce' (store into out[token_id*topk+slot]). INTER_MAX must equal the runtime inter_dim (unrolled K-loop); SBM None -> SBM==BM byte-identical."""
+    """Compile gemm2 a4w4 down-proj; epilog 'atomic' (weighted atomic-fadd) or 'reduce' (store into out[token_id*topk+slot]). INTER_MAX must equal the runtime inter_dim (unrolled K-loop); SBM None -> SBM==BM byte-identical.
+    K_VALID < INTER_MAX: K columns from K_VALID on are zero padding the kernel neither reads nor needs finite.
+
+    g2_spart=-2 (_xcdmap2): m block m runs on XCD m % 8 with all its n tiles, so an m
+    block's A rows and an expert's weights stay in one XCD's L2 (the grid has 8 spare
+    m blocks of workgroups, which exit). The arguments below change the schedule
+    only; each adds a tag to the name when set.
+    g2_a_resident n >= 2 (_ares_bd<n>; fp8 A, fp4 B, reduce epilog, bf16 LDS): every
+      K tile of A has its own LDS slot, all A loads precede the K loop, which has no
+      barrier between K steps, and the weight tiles go n - 1 K tiles ahead
+      (gemm2_body_a_resident).
+    g2_apad (_apad; g2_a_resident, with g2_spart=-2 or a composition): an A row of
+      padding reads past the end of A (zeros, no memory request); the row ids load
+      first and the A loads go out after the first weight loads.
+    g2_hskip (_hsk; g2_apad, g2_spart=-2, BM 64): a tile whose upper 32 rows are
+      padding skips their A reads and MFMAs.
+    g2_early_eid (_eeid; g2_hskip): the expert id and the half-skip row load with the
+      block count instead of after its test.
+    g2_lastnt bits (_lnt<bits>; g2_a_resident, SBM == BM): nt loads on the last block
+      of an expert (1: weight tiles past the first, 2: also the first, 4: the weight
+      scales).
+    g2_greedy False (_ngr): fp8 A without greedy-reverse-local-assignment.
+    g2_karg_preload n (_kp<n>): the first n dwords of the kernel arguments preloaded
+      into SGPRs.
+    """
     SBM = _norm_sbm(SBM, BM)
+    if K_VALID is None or K_VALID >= INTER_MAX:
+        K_VALID = INTER_MAX
+    if K_VALID % 32 or K_VALID <= 0:
+        raise AssertionError(
+            f"K_VALID must be a positive multiple of 32, got {K_VALID}"
+        )
     if BM not in (16, 32, 64, 128) or epilog not in ("atomic", "reduce", "scatter"):
         raise AssertionError(
             f"mxfp4_moe_gemm2 supports only (BM in {{16,32,64,128}}, "
@@ -233,6 +273,32 @@ def compile_gemm2_a4w4_port(
         g2_bf16_lds = os.environ.get("MXFP4_G2_BF16_LDS", "1") == "1"
     g2_bf16_lds = bool(g2_bf16_lds)
     g2_prefetch_ids = bool(g2_prefetch_ids and g2_bf16_lds)
+    if g2_spart < 0 and (g2_spart != -2 or SBM != BM or persist or use_scatter):
+        raise ValueError(
+            f"g2_spart={g2_spart}: only -2, with SBM == BM and not persistent"
+        )
+    if g2_a_resident and (
+        g2_a_resident < 2
+        or (a_dtype, b_dtype) != ("fp8", "fp4")
+        or not use_reduce
+        or not g2_bf16_lds
+        or compact_route
+        or _input_row_resolver is not None
+    ):
+        raise ValueError(
+            "g2_a_resident is a weight depth >= 2, for fp8 A, fp4 B, the reduce "
+            "epilog and bf16 LDS"
+        )
+    if g2_apad and not (g2_a_resident and (g2_spart == -2 or _composition is not None)):
+        raise ValueError("g2_apad needs g2_a_resident and g2_spart=-2 or a composition")
+    if g2_hskip and not (g2_apad and g2_spart == -2 and BM == 64):
+        raise ValueError("g2_hskip needs g2_apad, g2_spart=-2 and BM 64")
+    if g2_early_eid and not g2_hskip:
+        raise ValueError("g2_early_eid needs g2_hskip")
+    if g2_lastnt and not (g2_a_resident and SBM == BM):
+        raise ValueError("g2_lastnt needs g2_a_resident and SBM == BM")
+    if _composition is not None and (g2_karg_preload or not g2_greedy):
+        raise ValueError("a composition sets its own LLVM options")
     KH_TILE_A = BK // (1 if is_f8 else 2)  # A LDS K-tile bytes (fp8 256, fp4 128)
     slot_bytes = BM * KH_TILE_A
     if use_scatter:
@@ -248,6 +314,8 @@ def compile_gemm2_a4w4_port(
         # so lds_bytes and occupancy are unchanged; otherwise keep 2 and let
         # a_slot_alias fence the prefetch instead.
         aStages = 3 if (not g2_bf16_lds or 3 * slot_bytes <= c_lds_bytes) else 2
+    if g2_a_resident:
+        aStages = max(aStages, (min(K_VALID, INTER_MAX) + BK - 1) // BK)
     a_slot_alias = aStages <= kStages
     lds_bytes = max(c_lds_bytes, aStages * slot_bytes)
     # _ldspa: the bf16 scatter epilogue writes C through LDS with 16-byte nt stores.
@@ -258,7 +326,7 @@ def compile_gemm2_a4w4_port(
                 "g2_scatter_lds_pairs (_ldspa) needs epilog='scatter', bf16 output and no bias"
             )
         lds_bytes = max(lds_bytes, scatter_lds_pairs_bytes(BM, BN))
-    K_TILES_RT_MAX = INTER_MAX // BK
+    K_TILES_RT_MAX = (K_VALID + BK - 1) // BK
     g2_apre = aStages >= K_TILES_RT_MAX
     a_preload = min(aStages, K_TILES_RT_MAX) if g2_apre else kStages
     # N_OUT = model_dim/hidden is runtime; HIDDEN_MAX is a compile/cache bucket
@@ -317,7 +385,11 @@ def compile_gemm2_a4w4_port(
         persist_tag = ""
     bh_tag = "_bhoist" if g2_bhoist else ""
     apf_tag = "_apf" if g2_ascale_pf else ""
-    spart_tag = f"_spart{g2_group_num}x{g2_m01}" if g2_spart > 0 else ""
+    spart_tag = (
+        f"_spart{g2_group_num}x{g2_m01}"
+        if g2_spart > 0
+        else (f"_xcdmap{-g2_spart}" if g2_spart < 0 else "")
+    )
     bf16lds_tag = "_bf16lds" if g2_bf16_lds else ""
     noil_tag = "_noil" if g2_bf16_lds and compact_route else ""
     dw_tag = "_dw" if g2_defer_weight else ""
@@ -338,8 +410,23 @@ def compile_gemm2_a4w4_port(
     tile_tag = "" if (BN, BK) == (256, 256) else f"_bn{BN}_bk{BK}"
     bias_tag = "_bias" if enable_bias else ""
     ldspa_tag = "_ldspa" if g2_scatter_lds_pairs else ""
+    kvalid_tag = "" if K_VALID == INTER_MAX else f"_kv{K_VALID}"
     g2_epi_lanes = _pick_epi_lanes(BM, BN, route_out_fp8 or route_out_fp4, g2_scale_blk)
-    tag = f"hmax{HIDDEN_MAX}_imax{INTER_MAX}_bm{BM}{tile_tag}{'_nt' if use_nt else ''}_{etag}{atag}{btag}{sbm_tag}{shared_scale_tag}{persist_tag}{bh_tag}{apf_tag}{spart_tag}{bf16lds_tag}{noil_tag}{dw_tag}{pitch_tag}{sblk_tag}{out_tag}{compact_tag}{bias_tag}{output_range_tag}{ldspa_tag}_v2_biasabi7{route_guard_tag}"
+    tag = f"hmax{HIDDEN_MAX}_imax{INTER_MAX}{kvalid_tag}_bm{BM}{tile_tag}{'_nt' if use_nt else ''}_{etag}{atag}{btag}{sbm_tag}{shared_scale_tag}{persist_tag}{bh_tag}{apf_tag}{spart_tag}{bf16lds_tag}{noil_tag}{dw_tag}{pitch_tag}{sblk_tag}{out_tag}{compact_tag}{bias_tag}{output_range_tag}{ldspa_tag}_v2_biasabi7{route_guard_tag}"
+    if g2_karg_preload:
+        tag = f"{tag}_kp{int(g2_karg_preload)}"
+    if not g2_greedy:
+        tag = f"{tag}_ngr"
+    if g2_a_resident:
+        tag = f"{tag}_ares_bd{int(g2_a_resident)}"
+    if g2_lastnt:
+        tag = f"{tag}_lnt{int(g2_lastnt)}"
+    if g2_apad:
+        tag = f"{tag}_apad"
+    if g2_hskip:
+        tag = f"{tag}_hsk"
+    if g2_early_eid:
+        tag = f"{tag}_eeid"
     name = f"gemm2_a4w4_port_{tag}{valid_tokens_tag}" + (
         "_idpf" if g2_prefetch_ids else ""
     )
@@ -390,6 +477,8 @@ def compile_gemm2_a4w4_port(
         lds,
         mn_idx=None,
         resolved_input_rows=(),
+        e_pre=None,
+        nxt_pre=None,
     ):
         if const_expr(use_scatter):
             i32_inter = fx.Int32(INTER_MAX)
@@ -404,7 +493,35 @@ def compile_gemm2_a4w4_port(
         aq_num = aq_rows * fx.Int64(k_bytes)
         lds_base_i32 = fx.Int32(fx.ptrtoint(lds.buf.ptr))
 
-        def issue_all_a_loads(m_row0):
+        def load_pad_ids(m_row0):
+            # the sorted ids of the A rows this lane DMAs (one per row group)
+            lanes_per_row = KH_TILE_A // 16
+            rows_per_call = 64 // lanes_per_row
+            rows_per_wave = BM // 4
+            partial = rows_per_wave < rows_per_call
+            ng = 1 if partial else rows_per_wave // rows_per_call
+            base = (
+                (wave % fx.Int32(BM // rows_per_call)) * rows_per_call
+                if partial
+                else wave * rows_per_wave
+            )
+            lane_row = lane // lanes_per_row
+            out = []
+            for g in range_constexpr(ng):
+                srow = m_row0 + base + g * rows_per_call + lane_row
+                out.append((srow, global_typed_ptr(arg_stids, T.i32)[srow]))
+            return out
+
+        def pad_rows(loaded):
+            # a padding row reads past the end of A: zeros, and no memory request
+            return [
+                ((packed & fx.Int32(0x00FFFFFF)) < i32_M).select(
+                    srow, fx.Int32(0x200000)
+                )
+                for srow, packed in loaded
+            ]
+
+        def issue_all_a_loads(m_row0, rows=None):
             for slot in range_constexpr(a_preload):
                 issue_a_load_lds_dt(
                     arg_aq,
@@ -419,7 +536,10 @@ def compile_gemm2_a4w4_port(
                     KH_TILE_A,
                     k_bytes,
                     BM=BM,
-                    resolved_rows=resolved_input_rows,
+                    resolved_rows=resolved_input_rows if rows is None else rows,
+                    k_valid_bytes=(
+                        None if K_VALID == INTER_MAX else K_VALID // (1 if is_f8 else 2)
+                    ),
                 )
 
         # Keep capacity for addressing and scheduling. Only atomic writes use
@@ -429,7 +549,48 @@ def compile_gemm2_a4w4_port(
             valid_tokens = global_typed_ptr(arg_cumsum, T.i32)[1]
             write_limit = (valid_tokens < i32_M).select(valid_tokens, i32_M)
 
-        def run_unit(unit_bx, mn_idx=None):
+        def run_unit(unit_bx, mn_idx=None, issue_a=None, m_live=None, e_pre=e_pre):
+            if const_expr(g2_a_resident):
+                gemm2_body_a_resident(
+                    lds_base_i32,
+                    arg_ascale,
+                    arg_bq,
+                    arg_bscale,
+                    arg_eids,
+                    arg_stids,
+                    arg_sweights,
+                    arg_bias,
+                    i32_M,
+                    i32_max_m_blocks,
+                    arg_out,
+                    lane,
+                    wave,
+                    i32_inter,
+                    i32_hidden,
+                    m_block_idx=mn_idx[0],
+                    n_block_idx=mn_idx[1],
+                    BM=BM,
+                    BN=BN,
+                    BK=BK,
+                    INTER_MAX=INTER_MAX,
+                    K_VALID=K_VALID,
+                    topk=topk,
+                    SBM=SBM,
+                    B_DEPTH=int(g2_a_resident),
+                    g2_epi_lanes=g2_epi_lanes,
+                    reduce_store_cache_modifier=_reduce_store_cache_modifier,
+                    write_limit=write_limit,
+                    route_out_fp8=route_out_fp8,
+                    g2_defer_weight=g2_defer_weight,
+                    g2_out_pitch_align=g2_out_pitch_align,
+                    g2_scale_blk=g2_scale_blk,
+                    last_nt=int(g2_lastnt),
+                    issue_a=issue_a,
+                    m_live=m_live,
+                    e_pre=e_pre,
+                    nxt_pre=nxt_pre,
+                )
+                return
             gemm2_body_v2(
                 lds_base_i32,
                 arg_ascale,
@@ -453,6 +614,7 @@ def compile_gemm2_a4w4_port(
                 BK=BK,
                 use_nt=use_nt,
                 INTER_MAX=INTER_MAX,
+                K_VALID=K_VALID,
                 aStages=aStages,
                 a_slot_alias=a_slot_alias,
                 a_dtype=a_dtype,
@@ -484,7 +646,18 @@ def compile_gemm2_a4w4_port(
                 write_limit=write_limit,
             )
 
-        if const_expr(mn_idx is not None):
+        if const_expr(mn_idx is not None and g2_apad):
+            # composed tile: padding rows load nothing, the A loads go out after the
+            # first weight loads, inside the tile body
+            m_row0 = mn_idx[0] * fx.Int32(BM)
+            loaded = load_pad_ids(m_row0)
+            rocdl.sched_barrier(0)
+            run_unit(
+                fx.Int32(0),
+                mn_idx=mn_idx,
+                issue_a=lambda: issue_all_a_loads(m_row0, rows=pad_rows(loaded)),
+            )
+        elif const_expr(mn_idx is not None):
             issue_all_a_loads(mn_idx[0] * fx.Int32(BM))
             rocdl.sched_barrier(0)
             run_unit(fx.Int32(0), mn_idx=mn_idx)
@@ -503,6 +676,89 @@ def compile_gemm2_a4w4_port(
                 issue_all_a_loads(_udiv(unit_bx, num_n_blocks) * fx.Int32(BM))
                 rocdl.sched_barrier(0)
                 run_unit(unit_bx)
+        elif const_expr(not persist and g2_spart == -2):
+            if const_expr(not g2_early_eid):
+                cumsum0 = global_typed_ptr(arg_cumsum, T.i32)[0]
+                total_m_blocks = _udiv(cumsum0, BM)
+            xcd = bx_i32 & fx.Int32(7)
+            loc = bx_i32 >> fx.Int32(3)
+            xq = _udiv(loc, num_n_blocks)
+            ynb = loc - xq * fx.Int32(num_n_blocks)
+            ymb = xq * fx.Int32(8) + xcd
+            e_early = None
+            if const_expr(g2_early_eid):
+                # the expert id and the half-skip row load together with the block
+                # count (clamped into the arrays), not after its test
+                ymb_c = (ymb < i32_max_m_blocks).select(
+                    ymb, i32_max_m_blocks - fx.Int32(1)
+                )
+                rocdl.sched_barrier(0)
+                e_early = rocdl.readfirstlane(
+                    T.i32, _raw(global_typed_ptr(arg_eids, T.i32)[ymb_c])
+                )
+                mid_early = global_typed_ptr(arg_stids, T.i32)[
+                    ymb_c * fx.Int32(BM) + fx.Int32(BM // 2)
+                ]
+                cumsum0 = global_typed_ptr(arg_cumsum, T.i32)[0]
+                total_m_blocks = _udiv(cumsum0, BM)
+                rocdl.sched_barrier(0)
+                upper_early = (mid_early & fx.Int32(0x00FFFFFF)) < i32_M
+                # e >= 0 holds for every valid block: the test keeps both loads
+                # ahead of the branch, so their latencies overlap the block count's
+                live_ok = (ymb < total_m_blocks) & (
+                    (fx.Int32(e_early) >= fx.Int32(0)) | upper_early
+                )
+            else:
+                live_ok = ymb < total_m_blocks
+            if live_ok:
+                yunit = ymb * fx.Int32(num_n_blocks) + ynb
+                if const_expr(e_early is not None):
+                    pad_loaded = load_pad_ids(ymb * fx.Int32(BM))
+                    upper_live = upper_early
+                    rocdl.sched_barrier(0)
+                    run_unit(
+                        yunit,
+                        mn_idx=(ymb, ynb),
+                        issue_a=lambda: issue_all_a_loads(
+                            ymb * fx.Int32(BM), rows=pad_rows(pad_loaded)
+                        ),
+                        m_live=(upper_live, BM // 32),
+                        e_pre=e_early,
+                    )
+                elif const_expr(g2_apad):
+                    # the ids load now; the A loads go out after the first weight
+                    # loads, inside the tile body
+                    pad_loaded = load_pad_ids(ymb * fx.Int32(BM))
+                    if const_expr(g2_hskip):
+                        # padding comes last in a block: the upper half is all
+                        # padding when its first row is
+                        mid_tok = global_typed_ptr(arg_stids, T.i32)[
+                            ymb * fx.Int32(BM) + fx.Int32(BM // 2)
+                        ]
+                        upper_live = (mid_tok & fx.Int32(0x00FFFFFF)) < i32_M
+                        rocdl.sched_barrier(0)
+                        # tested inside the body once the prologue's loads are out
+                        run_unit(
+                            yunit,
+                            mn_idx=(ymb, ynb),
+                            issue_a=lambda: issue_all_a_loads(
+                                ymb * fx.Int32(BM), rows=pad_rows(pad_loaded)
+                            ),
+                            m_live=(upper_live, BM // 32),
+                        )
+                    else:
+                        rocdl.sched_barrier(0)
+                        run_unit(
+                            yunit,
+                            mn_idx=(ymb, ynb),
+                            issue_a=lambda: issue_all_a_loads(
+                                ymb * fx.Int32(BM), rows=pad_rows(pad_loaded)
+                            ),
+                        )
+                else:
+                    issue_all_a_loads(ymb * fx.Int32(BM))
+                    rocdl.sched_barrier(0)
+                    run_unit(yunit, mn_idx=(ymb, ynb))
         elif const_expr(not persist and g2_spart <= 0):
             # One-shot naive linear block->(m,n): issue A->LDS before the cumsum load (latency overlap).
             issue_all_a_loads(_udiv(bx_i32, num_n_blocks) * fx.Int32(BM))
@@ -577,7 +833,11 @@ def compile_gemm2_a4w4_port(
         i32_inter,
         i32_hidden,
         lds,
+        e_pre=None,
+        nxt_pre=None,
     ):
+        # e_pre / nxt_pre: the expert ids of this block and the next, when the
+        # composition loaded them already (g2_a_resident only)
         m_row = m_block_idx * fx.Int32(BM)
         resolved_rows = (
             ()
@@ -607,6 +867,8 @@ def compile_gemm2_a4w4_port(
             lds,
             mn_idx=(m_block_idx, n_block_idx),
             resolved_input_rows=resolved_rows,
+            e_pre=e_pre,
+            nxt_pre=nxt_pre,
         )
 
     if _composition is not None:
@@ -699,6 +961,8 @@ def compile_gemm2_a4w4_port(
             grid_x = (total_work > fx.Int32(4 * cu_num)).select(
                 fx.Int32(cu_num), total_work
             )
+        elif const_expr(g2_spart == -2):
+            grid_x = (i32_grid_blocks + fx.Int32(8)) * num_n_blocks
         else:
             grid_x = i32_grid_blocks * num_n_blocks
         gemm2_kernel(
@@ -720,11 +984,15 @@ def compile_gemm2_a4w4_port(
             i32_grid_blocks,
         ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
 
-    if is_f8:
+    if is_f8 and g2_greedy:
         # a8w4 stage 2: reverse local assignment (see mxfp4_gemm1.py), new LLVM only.
         launch_gemm2.compile_hints.setdefault("llvm_options", {})[
             "greedy-reverse-local-assignment"
         ] = True
+    if g2_karg_preload:
+        launch_gemm2.compile_hints.setdefault("llvm_options", {})[
+            "amdgpu-kernarg-preload-count"
+        ] = int(g2_karg_preload)
     return launch_gemm2
 
 
@@ -754,6 +1022,7 @@ def get_g2(
     g2_prefetch_ids=False,
     use_valid_token_count=False,
     g2_scatter_lds_pairs=False,
+    K_VALID=None,
 ):
     # Cache key uses compile-time buckets; runtime model_dim shares a launcher
     # within HIDDEN_MAX (INTER_MAX is the exact inter_dim: the K-loop is unrolled).
@@ -763,6 +1032,8 @@ def get_g2(
     persist = bool(persist or epilog == "scatter")
     use_valid_token_count = bool(use_valid_token_count and epilog == "atomic")
     cu_key = cu_num if persist else 0
+    if K_VALID is None or K_VALID >= INTER_MAX:
+        K_VALID = INTER_MAX
     # gemm2 perf knobs enter the key; defaults ON (env override), matching compile_gemm2_a4w4_port.
     g2_bhoist = os.environ.get("MXFP4_G2_BHOIST", "1") == "1"
     g2_ascale_pf = os.environ.get("MXFP4_G2_ASCALE_PF", "1") == "1"
@@ -795,6 +1066,7 @@ def get_g2(
         g2_prefetch_ids,
         use_valid_token_count,
         bool(g2_scatter_lds_pairs),
+        K_VALID,
     )
     launch = G2_CACHE.get(key)
     if launch is None:
@@ -822,6 +1094,7 @@ def get_g2(
             g2_prefetch_ids=g2_prefetch_ids,
             use_valid_token_count=use_valid_token_count,
             g2_scatter_lds_pairs=g2_scatter_lds_pairs,
+            K_VALID=K_VALID,
         )
         # The key holds every compile argument, the env knobs resolved above
         # included. The cache builds an entry from a launcher it compiles
@@ -869,8 +1142,12 @@ def mxfp4_moe_gemm2(
     out_scale=None,
     use_valid_token_count=False,
     g2_scatter_lds_pairs=False,
+    D_INTER_VALID=None,
 ):
     """Stage-2 down-proj gemm for unpadded dimensions.
+
+    D_INTER_VALID < D_INTER: K columns from D_INTER_VALID on are zero padding of
+    w2 (and of the intermediate), neither read nor required to be finite.
 
     out_dtype='fp4' (epilog='scatter' only): ``out`` is uint8 [max_sorted, D_HIDDEN//2]
     packed fp4 and ``out_scale`` is uint8 [max_sorted, D_HIDDEN//32] e8m0, both unweighted.
@@ -976,6 +1253,7 @@ def mxfp4_moe_gemm2(
         g2_prefetch_ids=g2_prefetch_ids,
         use_valid_token_count=use_valid_token_count,
         g2_scatter_lds_pairs=g2_scatter_lds_pairs,
+        K_VALID=D_INTER_VALID,
     )
     max_m_blocks = (max_sorted + BM - 1) // BM
     if persist:

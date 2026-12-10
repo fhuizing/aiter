@@ -420,12 +420,20 @@ class _FlydslStage1(Segment):
         return {"tuned": True}
 
     def build(self, p, params):
+        kwargs = {}
+        if params.get("tuned", False):
+            # As get_2stage_cfgs gives a tuned row: a v2-layout stage 2 skips the
+            # inter_dim padding, so stage 1 need not compute it.
+            kwargs["stage2_skips_inter_pad"] = str(
+                params.get("kernel2", "")
+            ).startswith("flydsl_moe2_layout_")
         return functools.partial(
             _flydsl_stage1_wrapper,
             kernelName=params.kernel,
             activation=p.activation.activation,
             inter_dim_pad=p.layout.intermediate_pad,
             model_dim_pad=p.layout.hidden_pad,
+            **kwargs,
         )
 
     def metadata_fields(self, p, params):
@@ -635,6 +643,7 @@ class FlydslLayoutGemm2(Segment):
             model_dim=s.model_dim,
             inter_dim=s.inter_dim,
             num_experts=s.experts,
+            inter_dim_pad=p.layout.intermediate_pad,
         )
 
     def metadata_fields(self, p, params):

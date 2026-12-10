@@ -109,6 +109,13 @@ _MX_MOE = (
     "kernels/mfma_preshuffle_pipeline.py",
     "moe_common.py",
 )
+# Whether a stage-1 build with an MXFP8 output quantizes it exactly, and for
+# which (tile_m, waves_per_eu, xcd_swizzle) keys: read by the builder, in no
+# build argument.
+_MX_MOE_ENV = (
+    "AITER_MOE_S1_FP8_EXACT",
+    "AITER_MOE_S1_FP8_EXACT_KEYS",
+)
 _GFX1250_GEMM = (
     "kernels/act.py",
     "kernels/gemm_common_gfx1250.py",
@@ -296,15 +303,19 @@ AOT_CACHES = {
     },
     "mixed_moe_gemm1": {
         "sources": _MX_MOE,
+        "env": _MX_MOE_ENV,
     },
     "mixed_moe_gemm2": {
         "sources": _MX_MOE,
+        "env": _MX_MOE_ENV,
     },
     "mixed_fhmoe_gemm1": {
         "sources": _MX_MOE,
+        "env": _MX_MOE_ENV,
     },
     "mixed_fhmoe_gemm2": {
         "sources": _MX_MOE,
+        "env": _MX_MOE_ENV,
     },
     "mxfp4_moe_gemm1": {
         "sources": (
